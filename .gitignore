@@ -1,0 +1,42 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local third-party binaries & archives (download iyear/tdl into bin/tdl.exe)
+bin/*.exe
+bin/*.zip
+bin/LICENSE
+bin/README.md
+bin/README_zh.md
+
+# Local user configuration, sessions, runtime state & downloads
+config.json
+data/
+downloads/
+*.session
+*.session*
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+.tg-download-*/
+
+# Python caches & build artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

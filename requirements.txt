@@ -1,0 +1,10 @@
+# Core image processing, Telegram fallback client, proxy & low-RAM PDF packaging
+pillow>=11.0.0
+telethon>=1.40.0
+pysocks>=1.7.1
+img2pdf>=0.6.0
+pikepdf>=9.0.0
+
+# Native AES-IGE acceleration for Telethon (prebuilt cp39/cp310 wheels on Windows)
+# On Python 3.11+, you may optionally install cryptg>=0.6
+cryptg>=0.4.0,<0.6; python_version < "3.11"
