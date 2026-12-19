@@ -30,7 +30,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 2. **选好目录。** 首次启动使用项目下的 `downloads/`。可在「高级设置」更改，新设置不会自动搬迁已有文件。程序会生成 `config.json`，无需手动复制[示例配置](config.example.json)。
 3. **按需登录。** 用「扫码登录」或双击 [首次登录Telegram(扫码).bat](首次登录Telegram%28扫码%29.bat)，在手机「设置 → 设备 → 连接桌面设备」授权。只处理有权访问和保存的内容。
 
-安装脚本仅在缺少对应文件时创建 `.venv`、安装 [Python 依赖](requirements.txt)、下载并校验 [iyear/tdl v0.20.4](https://github.com/iyear/tdl/releases/tag/v0.20.4)。已有虚拟环境只检查导入。已有 `bin/tdl.exe` 和 `config.json` 保持原样。可追加 `-SkipTdl` 仅安装 Python 环境，或用 `-Python "python.exe"` 选择解释器。
+安装脚本仅在缺少对应文件时创建 `.venv`、安装 [Python 依赖](requirements.txt)、下载并校验 [iyear/tdl v0.20.4](https://github.com/iyear/tdl/releases/tag/v0.20.4)。已有虚拟环境只检查导入。Windows 新安装使用 pywin32 创建中文快捷方式，旧环境仍可使用原有的 PowerShell 方式。已有 `bin/tdl.exe` 和 `config.json` 保持原样。可追加 `-SkipTdl` 仅安装 Python 环境，或用 `-Python "python.exe"` 选择解释器。
 
 ## 选择下载方式
 

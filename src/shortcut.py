@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -460,6 +461,27 @@ def _run_powershell_utf16(script: str) -> subprocess.CompletedProcess:
     )
 
 
+@contextmanager
+def _unicode_shell_link():
+    """WScript may reject CJK paths on non-Chinese Windows. Keep it for older installs."""
+    try:
+        import pythoncom
+        from win32com.shell import shell
+    except ImportError:
+        yield None
+        return
+
+    # Shortcut creation can run on an HTTP worker thread.
+    pythoncom.CoInitialize()
+    try:
+        link = pythoncom.CoCreateInstance(
+            shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLinkW
+        )
+        yield link, link.QueryInterface(pythoncom.IID_IPersistFile)
+    finally:
+        pythoncom.CoUninitialize()
+
+
 def _create_lnk_shortcut(
     project_root: Path,
     dest_dir: Path,
@@ -488,6 +510,17 @@ def _create_lnk_shortcut(
 
     if os.name != "nt":
         raise OSError(f"Windows {location_label} shortcut (.lnk) creation requires Windows.")
+
+    with _unicode_shell_link() as native:
+        if native is not None:
+            link, file = native
+            link.SetPath(str(target_bat))
+            link.SetWorkingDirectory(str(root))
+            link.SetIconLocation(str(icon_path), 0)
+            link.SetDescription(description)
+            link.SetShowCmd(1)
+            file.Save(str(lnk_path), 1)
+            return lnk_path
 
     ps_script = "\n".join(
         [
@@ -565,10 +598,24 @@ def create_start_menu_shortcut(
 
 
 def inspect_shortcut(lnk_path: Path) -> Dict[str, str]:
-    """Read back a Windows `.lnk` shortcut's properties via WScript.Shell for verification."""
+    """Read back a Windows `.lnk` shortcut's properties for verification."""
     path = Path(lnk_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"快捷方式不存在: {path}")
+    with _unicode_shell_link() as native:
+        if native is not None:
+            link, file = native
+            file.Load(str(path), 0)
+            icon, index = link.GetIconLocation()
+            return {
+                "FullName": str(path),
+                "TargetPath": link.GetPath(0)[0],
+                "WorkingDirectory": link.GetWorkingDirectory(),
+                "IconLocation": f"{icon},{index}",
+                "Description": link.GetDescription(),
+                "WindowStyle": str(link.GetShowCmd()),
+            }
+
     ps_script = "\n".join(
         [
             "$ErrorActionPreference = 'Stop'",

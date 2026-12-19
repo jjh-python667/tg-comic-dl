@@ -875,11 +875,13 @@ class TestWebUIServer(unittest.TestCase):
         self.assertTrue(self.cbz_comic_path.is_file())
 
     def test_security_path_confinement_open_folder_and_download(self) -> None:
-        # 1. Arbitrary system path on /api/open-folder must be rejected with 403
+        # 1. Use a native absolute path outside both allowed roots on every OS.
+        outside_file = self.root / "outside.txt"
+        outside_file.write_text("fixture", encoding="utf-8")
         st_sys, res_sys = self._json(
             "/api/open-folder",
             method="POST",
-            json_body={"path": r"C:\Windows\System32\cmd.exe"},
+            json_body={"path": str(outside_file.resolve())},
         )
         self.assertEqual(st_sys, 403)
         self.assertFalse(res_sys["ok"])
@@ -998,8 +1000,15 @@ class TestWebUIServer(unittest.TestCase):
             self.assertEqual(self._json("/api/config", method="POST", json_body={key: val})[0], 400)
 
     def test_invalid_and_huge_request_bodies_do_not_execute_commands(self) -> None:
-        for data, expected in ((b"[1,2]", 400), (b"{", 400), (b"x" * (2 ** 20 + 16), 413)):
-            req = urllib.request.Request(self.base_url + "/api/jobs/clear", data=data, method="POST")
+        # The server rejects oversize requests from the headers alone. If we also send
+        # the body, Windows can reset the socket while the client is still writing.
+        cases = (
+            (b"[1,2]", {}, 400),
+            (b"{", {}, 400),
+            (b"", {"Content-Length": str(2 ** 20 + 16)}, 413),
+        )
+        for data, headers, expected in cases:
+            req = urllib.request.Request(self.base_url + "/api/jobs/clear", data=data, headers=headers, method="POST")
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 urllib.request.urlopen(req, timeout=4).close()
             self.assertEqual(caught.exception.code, expected)

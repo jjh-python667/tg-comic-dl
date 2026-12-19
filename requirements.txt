@@ -5,6 +5,9 @@ pysocks>=1.7.1
 img2pdf>=0.6.0
 pikepdf>=9.0.0
 
+# Native Unicode .lnk creation, including non-Chinese Windows installations
+pywin32>=306; sys_platform == "win32"
+
 # Native AES-IGE acceleration for Telethon (prebuilt cp39/cp310 wheels on Windows)
 # On Python 3.11+, you may optionally install cryptg>=0.6
 cryptg>=0.4.0,<0.6; python_version < "3.11"

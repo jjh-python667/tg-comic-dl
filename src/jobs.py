@@ -262,7 +262,7 @@ class ConfigStore:
         return {
             "output_dir": _default_output_dir(self.project_root),
             "classification_mode": "smart",
-            "proxy": detect_windows_proxy(),
+            "proxy": "",  # Probe once in _load_or_init, only when no proxy was saved.
             "include_cover": True,
             "only_images_and_comics": True,
             "include_archives": True,

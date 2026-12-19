@@ -61,12 +61,15 @@ def _make_fake_project(tmp_root: Path) -> Path:
 
 class TestConfigStoreAndMigration(unittest.TestCase):
     def test_clean_install_and_explicit_location(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(jobs_mod, "detect_windows_proxy", return_value=""):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            jobs_mod, "detect_windows_proxy", return_value=""
+        ) as detect:
             project = Path(tmp).resolve()
             store = ConfigStore(project)
             self.assertEqual(store.get()["output_dir"], str(project / "downloads"))
             custom = project / "other" / "tg-comic-dl" / "downloads"
             store.update({"output_dir": str(custom)})
+            detect.assert_called_once_with()  # no proxy probes when validating update keys
             self.assertEqual(ConfigStore(project).get()["output_dir"], str(custom))
 
     def test_legacy_options_and_portable_downloads_path(self) -> None:
@@ -97,8 +100,8 @@ class TestConfigStoreAndMigration(unittest.TestCase):
                 store = ConfigStore(proj)
                 cfg = store.get()
 
-            expected_default = str((proj / "downloads").resolve())
-            self.assertEqual(cfg["output_dir"], expected_default)
+            # Windows can spell the same temporary directory with an 8.3 alias.
+            self.assertEqual(Path(cfg["output_dir"]).resolve(), (proj / "downloads").resolve())
             self.assertEqual(cfg["classification_mode"], "smart")
             self.assertEqual(cfg["threads"], 1)
             self.assertEqual(cfg["limit"], 4)
