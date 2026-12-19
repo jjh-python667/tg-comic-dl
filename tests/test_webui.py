@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import sys
@@ -928,6 +929,34 @@ class TestWebUIServer(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertFalse(outside_cbz.with_suffix(".pdf").exists())
 
+    def _assert_post_forbidden(self, path: str, **headers: str) -> None:
+        # A rejected request must get its response before the upload starts.
+        # Sending a body after the server closes can reset the socket on Windows.
+        code, response_headers, raw = self._req(
+            path, method="POST",
+            extra_headers={"Content-Type": "application/json", "Content-Length": "2", **headers},
+        )
+        self.assertEqual(code, 403, path)
+        self.assertFalse(json.loads(raw)["ok"], path)
+        self.assertEqual(response_headers.get("connection"), "close", path)
+
+    def test_early_rejection_closes_http11_connection_before_body(self) -> None:
+        for headers, expected in (
+            ({"Content-Length": "2", "Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Content-Length": "invalid"}, 400),
+            ({"Content-Length": "1048577"}, 413),
+        ):
+            with self.subTest(status=expected):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+                try:
+                    conn.request("POST", "/api/jobs", headers=headers)
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, expected)
+                        self.assertFalse(json.loads(response.read())["ok"])
+                        self.assertTrue(response.will_close)
+                finally:
+                    conn.close()
+
     def test_read_only_lan_and_cross_origin_guard(self) -> None:
         self.config_store.update({"telethon_api_hash": "test", "proxy": "http://localhost:1234"})
         with mock.patch.object(self.server.RequestHandlerClass, "_is_loopback_client", return_value=False):
@@ -954,14 +983,12 @@ class TestWebUIServer(unittest.TestCase):
                 "/api/trial/live-download",
                 "/api/trial/cleanup",
             ):
-                self.assertEqual(self._req(path, method="POST", json_body={})[0], 403, f"Expected 403 for POST {path}")
+                self._assert_post_forbidden(path)
             self.assertEqual(self._req("/api/channels")[0], 403)
             self.assertEqual(self._req("/api/subscriptions")[0], 403)
             self.assertEqual(self._req("/api/library/comics/a", method="DELETE")[0], 403)
             self.assertEqual(self._req("/api/library/summary")[0], 200)
-        code, _, _ = self._req("/api/config", method="POST", json_body={},
-                               extra_headers={"Origin": "https://example.org"})
-        self.assertEqual(code, 403)
+        self._assert_post_forbidden("/api/config", Origin="https://example.org")
 
     def test_lan_get_never_creates_archives_or_exposes_local_paths(self) -> None:
         rec = self.library.record_comic(title="folder", folder_path=self.folder_comic_dir)
@@ -984,7 +1011,7 @@ class TestWebUIServer(unittest.TestCase):
 
     def test_nonlocal_host_cannot_control_jobs_even_on_loopback(self) -> None:
         headers = {"Host": "not-local.invalid", "Origin": "http://not-local.invalid"}
-        self.assertEqual(self._req("/api/jobs/clear", method="POST", json_body={}, extra_headers=headers)[0], 403)
+        self._assert_post_forbidden("/api/jobs/clear", **headers)
 
     def test_ambiguous_delete_flag_cannot_delete_files_or_records(self) -> None:
         rec = self.library.record_comic(title="book", folder_path=self.folder_comic_dir)
@@ -1355,13 +1382,13 @@ class TestWebUIServer(unittest.TestCase):
         try:
             lan_req = urllib.request.Request(
                 f"http://127.0.0.1:{lan_server.server_port}/api/clipboard",
-                data=json.dumps({"enabled": True}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Content-Length": "17"},
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(lan_req, timeout=10)
+                urllib.request.urlopen(lan_req, timeout=4)
             self.assertEqual(ctx.exception.code, 403)
+            self.assertEqual(ctx.exception.headers.get("Connection"), "close")
             err_body = json.loads(ctx.exception.read().decode("utf-8"))
             self.assertFalse(err_body["ok"])
             self.assertFalse(watcher.enabled)
@@ -2080,17 +2107,9 @@ class TestWebUIServer(unittest.TestCase):
             )
             with mock.patch.object(self.server.RequestHandlerClass, "_is_loopback_client", return_value=False):
                 for route in trial_post_routes:
-                    code, _, raw = self._req(route, method="POST", json_body={})
-                    self.assertEqual(code, 403, f"LAN client must get 403 on POST {route}")
-                    self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+                    self._assert_post_forbidden(route)
             for route in trial_post_routes:
-                code, _, _ = self._req(
-                    route,
-                    method="POST",
-                    json_body={},
-                    extra_headers={"Origin": "https://evil.example"},
-                )
-                self.assertEqual(code, 403, f"Cross-origin client must get 403 on POST {route}")
+                self._assert_post_forbidden(route, Origin="https://evil.example")
             self.assertEqual(len(calls), calls_before_guard)
 
 

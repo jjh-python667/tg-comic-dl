@@ -990,7 +990,7 @@ def make_handler(
             if (self._is_loopback_client() and self.headers.get("Sec-Fetch-Site") != "cross-site"
                     and (not origin or origin == "http://" + self.headers.get("Host", ""))):
                 return True
-            self._send_json({"ok": False, "error": "仅限本机操作，局域网共享仅支持阅读和下载"}, status=403)
+            self._send_json({"ok": False, "error": "仅限本机操作，局域网共享仅支持阅读和下载"}, status=403, close=True)
             return False
 
         def _local_record(self, lib: ComicLibrary, comic_id: str) -> Optional[ComicRecord]:
@@ -1088,21 +1088,24 @@ def make_handler(
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
 
-        def _send_json(self, payload: Any, status: int = 200) -> None:
+        def _send_json(self, payload: Any, status: int = 200, *, close: bool = False) -> None:
             if not self._is_loopback_client():
                 payload = _reader_payload(payload)
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self._send_bytes(body, "application/json; charset=utf-8", status=status)
+            # Early rejections leave the request body unread. BaseHTTPRequestHandler
+            # also disables keep-alive when it sends Connection: close.
+            headers = {"Connection": "close"} if close else None
+            self._send_bytes(body, "application/json; charset=utf-8", status=status, extra_headers=headers)
 
         def _read_json(self) -> Optional[Dict[str, Any]]:
             lengths = self.headers.get_all("Content-Length") or ["0"]
             if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,12}", lengths[0])
                     or self.headers.get("Transfer-Encoding")):
-                self._send_json({"ok": False, "error": "请求长度无效。"}, status=400)
+                self._send_json({"ok": False, "error": "请求长度无效。"}, status=400, close=True)
                 return None
             length = int(lengths[0])
             if length > 1024 * 1024:
-                self._send_json({"ok": False, "error": "请求超过 1 MiB，请分批提交。"}, status=413)
+                self._send_json({"ok": False, "error": "请求超过 1 MiB，请分批提交。"}, status=413, close=True)
                 return None
             if not length:
                 return {}
