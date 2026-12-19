@@ -2032,6 +2032,9 @@
       justify-content: center;
       gap: 9px;
     }
+    .empty-trial-actions + .hint {
+      margin: 10px 0 0;
+    }
     .trial-cleanup-bar {
       position: sticky;
       top: 8px;
@@ -2307,7 +2310,7 @@
         手机打开「设置 → 设备 → 连接桌面设备」扫码。也可以先加载本地示例包。
       </div>
       <div class="banner-actions">
-        <button class="btn success sm" onclick="openTrialModal()">🎯 免登录一键试用</button>
+        <button type="button" class="btn success sm" data-trial-seed onclick="seedTrialLibrary()">加载本地示例包</button>
         <button class="btn primary sm" onclick="launchLogin('qr')">弹出二维码登录</button>
         <button class="btn sm" onclick="launchLogin('desktop')">导入桌面版会话</button>
         <button class="btn sm" onclick="launchLogin('code')">手机号验证码登录</button>
@@ -2684,15 +2687,7 @@
             <h2 class="card-title">下载队列与实时进度</h2>
             <button class="btn sm ghost" onclick="clearFinished()">清理已完成</button>
           </div>
-          <div id="jobsList" class="jobs-list">
-            <div class="empty">
-              <div>还没有下载任务。<br />在左侧粘贴帖子链接（漫画 / 动漫 / 视频 / 小说）并点击「一键下载」即可；还没登录 Telegram 也可直接试玩：</div>
-              <div class="empty-trial-actions">
-                <button type="button" class="btn primary sm" onclick="runLiveTrialDownload('full')">🚀 免登录实网试下漫画</button>
-                <button type="button" class="btn success sm" onclick="seedTrialLibrary()">✨ 加载本地示例包</button>
-              </div>
-            </div>
-          </div>
+          <div id="jobsList" class="jobs-list"></div>
         </div>
       </div>
     </section>
@@ -3386,6 +3381,7 @@
       trialBytes: 0,
       liveUrl: "",
       busy: false,
+      seeding: false,
       diagLoading: false,
       diagResult: null,
     };
@@ -4710,11 +4706,10 @@
         } else {
           grid.innerHTML = `
             <div class="empty" style="grid-column:1/-1;">
-              <div>本地资源库还是空的。<br/>去「一键下载」粘贴帖子链接，或点击上方「扫描目录入库」导入已有漫画/动漫/视频/小说；也可以免登录立即试玩：</div>
-              <div class="empty-trial-actions">
-                <button type="button" class="btn primary sm" onclick="seedTrialLibrary()">✨ 生成漫画/动漫/小说体验包</button>
-                <button type="button" class="btn success sm" onclick="runLiveTrialDownload('full')">🚀 免登录实网试下</button>
-              </div>
+              ${appStatus?.read_only
+                ? "资源库还是空的，请先在电脑端添加作品。"
+                : "已有作品？点「扫描目录入库」导入。也可以去「一键下载」粘贴帖子链接。"}
+              ${renderTrialActions()}
             </div>
           `;
         }
@@ -7114,14 +7109,28 @@
     // =========================================================================
     // Interactive Tryout Center & Environment Diagnostics
     // =========================================================================
+    function trialSeedLabel() {
+      return trialState.seeding ? "正在生成示例…" : "加载本地示例包";
+    }
+
+    function renderTrialActions() {
+      if (appStatus?.read_only) return "";
+      const disabled = trialState.busy ? "disabled" : "";
+      return `
+        <div class="empty-trial-actions">
+          <button type="button" class="btn primary sm" data-trial-seed onclick="seedTrialLibrary()" ${disabled}>${trialSeedLabel()}</button>
+          <button type="button" class="btn sm" onclick="runLiveTrialDownload('full')" ${disabled}>免登录实网试下漫画</button>
+        </div>
+        <p class="hint">本地示例无需登录，生成后自动打开资源库。实网试下会连接 Telegraph。</p>
+      `;
+    }
+
     function renderEmptyJobsHtml() {
       return `
         <div class="empty">
-          <div>还没有下载任务。<br/>在左侧粘贴帖子链接（漫画 / 动漫 / 视频 / 小说）并点击「一键下载」即可；还没登录 Telegram 也可直接试玩：</div>
-          <div class="empty-trial-actions">
-            <button type="button" class="btn primary sm" onclick="runLiveTrialDownload('full')">🚀 免登录实网试下漫画</button>
-            <button type="button" class="btn success sm" onclick="seedTrialLibrary()">✨ 加载本地示例包</button>
-          </div>
+          <strong>还没有下载任务</strong>
+          <div>粘贴帖子链接，点「一键下载」。也可以先用示例读漫画、看视频或翻小说。</div>
+          ${renderTrialActions()}
         </div>
       `;
     }
@@ -7197,6 +7206,10 @@
     }
 
     function setTrialButtonsDisabled(disabled) {
+      for (const button of document.querySelectorAll("[data-trial-seed], .empty-trial-actions button")) {
+        button.disabled = disabled;
+        if (button.hasAttribute("data-trial-seed")) button.textContent = trialSeedLabel();
+      }
       for (const id of ["trialSeedBtn", "trialLiveFullBtn", "trialLiveQuotaBtn", "trialCleanupModalBtn", "trialCleanupBarBtn"]) {
         const el = document.getElementById(id);
         if (el) el.disabled = Boolean(disabled);
@@ -7211,11 +7224,12 @@
     }
 
     async function seedTrialLibrary(opts = {}) {
-      if (trialState.busy) return;
+      if (trialState.busy || appStatus?.read_only) return;
       trialState.busy = true;
+      trialState.seeding = true;
       setTrialButtonsDisabled(true);
       if (opts.fromModal) setTrialNotice("⏳ 正在本地生成高清漫画、全彩条漫、可播放动漫 MP4（2集）与带封面 EPUB/TXT 小说...");
-      showToast("✨ 正在生成全能体验库（漫画/动漫/小说）...");
+      showToast("正在本地生成示例，完成后会自动打开资源库。");
       try {
         const res = await api("/api/trial/seed", {
           method: "POST",
@@ -7241,20 +7255,21 @@
         switchTab("library");
         showToast(
           created > 0
-            ? `✨ 全能体验库已就绪：新增 ${created} 部（共 ${total} 个试用示例），点任意封面立即可读可看可播！`
-            : `✨ 体验库已存在 ${total} 个试用示例，已为你打开「本地资源库」！`
+            ? `新增 ${created} 项示例。点《晴空物语》的封面开始试读。`
+            : `已有 ${total} 项示例。点封面阅读或播放。`
         );
       } catch {
-        if (opts.fromModal) setTrialNotice("❌ 网络错误：生成体验库失败。");
-        showToast("生成全能体验库失败");
+        if (opts.fromModal) setTrialNotice("无法生成示例，请检查本地服务后重试。");
+        showToast("无法生成示例，请检查本地服务后重试。");
       } finally {
+        trialState.seeding = false;
         trialState.busy = false;
         setTrialButtonsDisabled(false);
       }
     }
 
     async function runLiveTrialDownload(mode = "full", opts = {}) {
-      if (trialState.busy) return;
+      if (trialState.busy || appStatus?.read_only) return;
       trialState.busy = true;
       setTrialButtonsDisabled(true);
       const isQuota = mode === "quota_demo";
@@ -7518,6 +7533,7 @@
     // =========================================================================
     // Bootstrap
     // =========================================================================
+    document.getElementById("jobsList").innerHTML = renderEmptyJobsHtml();
     loadInitialStatus().catch(() => showToast("无法连接本地服务，请刷新重试"));
     pollJobs(true);
     setInterval(() => { if (!document.hidden) refreshStatus(); }, 8000);

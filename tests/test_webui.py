@@ -522,7 +522,8 @@ class TestWebUIServer(unittest.TestCase):
         self.assertIn("trialDiagList", html)
         self.assertIn("一键试用", html)
         self.assertIn("免登录实网试下漫画", html)
-        self.assertIn("生成漫画/动漫/小说体验包", html)
+        self.assertIn("加载本地示例包", html)
+        self.assertIn('data-trial-seed onclick="seedTrialLibrary()"', html)
         self.assertIn("一键清空全部试用", html)
         self.assertIn("环境一键体检诊断", html)
         # Strictly zero external CDN dependencies

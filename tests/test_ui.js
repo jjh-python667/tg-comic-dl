@@ -81,3 +81,34 @@ test("only advance over the contiguous selection in each channel", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(ctx.selectedCursorAdvances(posts, ["103", "105", "y8"]))),
     [{chat: "x", latest_post_id: 103}, {chat: "y", latest_post_id: 8}]);
 });
+
+test("local examples come first, stay locked while pending, and allow a retry", async () => {
+  const {ctx, pending, element} = mount();
+  const initial = element("jobsList").innerHTML;
+  assert.match(initial, /加载本地示例包[\s\S]*免登录实网试下漫画/);
+  assert.match(initial, /连接 Telegraph/);
+  const seed = {hasAttribute: () => true}, live = {hasAttribute: () => false};
+  ctx.document.querySelectorAll = () => [seed, live];
+  const first = ctx.seedTrialLibrary();
+  await ctx.seedTrialLibrary();
+  await ctx.runLiveTrialDownload();
+  assert.deepEqual(pending.map(p => p.url), ["/api/trial/seed"]);
+  assert.ok(seed.disabled && live.disabled);
+  assert.match(seed.textContent, /正在生成/);
+  assert.match(ctx.renderTrialActions(), /disabled>正在生成/);
+  pending[0].resolve({ok:false, error:"retry"});
+  await first;
+  assert.equal(seed.disabled, false);
+  assert.equal(live.disabled, false);
+  assert.equal(seed.textContent, "加载本地示例包");
+  assert.equal(ctx.renderEmptyJobsHtml(), initial);
+});
+
+test("read-only viewers cannot start local or network trials", async () => {
+  const {ctx, pending, run} = mount();
+  run("appStatus = {read_only: true}");
+  assert.equal(ctx.renderTrialActions(), "");
+  await ctx.seedTrialLibrary();
+  await ctx.runLiveTrialDownload();
+  assert.equal(pending.length, 0);
+});

@@ -9,7 +9,9 @@
 
 *Windows downloader and local media library for Telegram threads and Telegraph series. Try the built-in sample library without an account.*
 
-[安装脚本](scripts/setup.ps1) · [更新日志](CHANGELOG.md) · [报告问题](https://github.com/jjh-python667/tg-comic-dl/issues/new/choose)
+**[在线试读《晴空物语》](https://jjh-python667.github.io/projects/tg-comic-dl.html#read)** · [下载源码 ZIP](https://github.com/jjh-python667/tg-comic-dl/archive/refs/heads/main.zip) · [安装脚本](scripts/setup.ps1) · [更新日志](CHANGELOG.md) · [报告问题](https://github.com/jjh-python667/tg-comic-dl/issues/new/choose)
+
+网页试读展示内置示例包的 6 页漫画，无需安装或登录。想试视频、小说和本地书架，按下方步骤启动桌面端。
 
 ![下载页中已选择 5 GB 和 300 项限额，可使用剪贴板、收藏夹、频道与范围链接](docs/screenshots/download.webp)
 
