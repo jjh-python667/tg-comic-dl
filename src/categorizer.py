@@ -11,7 +11,7 @@ from .parser import sanitize_filename
 from .storage import write_json_atomic
 
 
-DEFAULT_LIBRARY_ROOT = Path(r"E:\TG_Comics")
+DEFAULT_LIBRARY_ROOT = Path("downloads")
 
 DEFAULT_CATEGORY_NAMES: Tuple[str, ...] = (
     "动漫番剧",

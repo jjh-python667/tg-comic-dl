@@ -1,191 +1,102 @@
-# 纸飞机资源一键下载器 & E盘资源库 (`tg-comic-dl`)
+# tg-comic-dl · 纸飞机资源下载器
 
-> **One-stop Telegram comment-section comic, anime/video, novel & Telegraph/Teletype downloader with a 10-category SQLite local library, CBZ (`ComicInfo.xml`) / low-RAM PDF packager, and built-in Comic / EPUB / HTTP-Range Video web readers.**
+[![CI](https://github.com/jjh-python667/tg-comic-dl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jjh-python667/tg-comic-dl/actions/workflows/ci.yml)
+[![License MIT](https://img.shields.io/badge/license-MIT-238636.svg)](LICENSE)
+[![Python 3.9 and 3.11](https://img.shields.io/badge/Python-3.9%20%7C%203.11-3776AB.svg)](.github/workflows/ci.yml)
+[![Node.js 22 UI tests](https://img.shields.io/badge/Node.js-22%20UI%20tests-43853d.svg)](tests/test_ui.js)
 
-[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](#快速部署与安装)
-[![Tests 201 Py + 4 JS](https://img.shields.io/badge/Tests-201%20Python%20%2B%204%20JS%20Passing-2ea44f)](#审计优化与本地性能基准)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+把 Telegram 帖子和评论区里的漫画、视频和小说整理成带封面的本地资源库。先用内置示例包翻几页，再决定是否登录。
 
-专为 **Telegram 频道与评论区** 打造的 Windows 一站式资源下载器与本地媒体库：支持 **评论区漫画图集、动漫番剧、影视视频、电子小说（TXT / MD / EPUB / MOBI / AZW3）** 以及 **`telegra.ph` / `graph.org` / `teletype.in`** 连载链接抓取。下载完成后自动智能归类入库至 **`E:\TG_Comics`**（可自定义目录），自带零前端构建的单页 Web UI、全屏漫画阅读器、EPUB 分章小说阅读器、支持进度条拖动的视频播放器与手机局域网扫码观看。
+*Windows downloader and local media library for Telegram threads and Telegraph series. Try the built-in sample library without an account.*
 
----
+[安装脚本](scripts/setup.ps1) · [更新日志](CHANGELOG.md) · [报告问题](https://github.com/jjh-python667/tg-comic-dl/issues/new/choose)
 
-## 核心特性 / Key Features
+![下载页中已选择 5 GB 和 300 项限额，可使用剪贴板、收藏夹、频道与范围链接](docs/screenshots/download.webp)
 
-### 1. 多源多媒体抓取 + 双引擎自动回退
-- **全格式覆盖**：支持一键切换内容模式（`全部资源` / `仅漫画图集` / `仅动漫视频` / `仅电子小说`），自动过滤小尺寸贴纸、表情包与语音，同时支持有评论区帖子自动抓全评论、主帖直发视频/小说直接下载。
-- **双引擎协作（`auto` 推荐模式）**：优先调用 [`iyear/tdl`](https://github.com/iyear/tdl) 极速并发下载（免填 API，支持二维码 / 手机号 / 导入 Telegram Desktop `tdata`）；遇未加入的私密讨论组（`CHANNEL_PRIVATE`）时，若已配置 Telethon 会自动无感切换接管，并支持 `cryptg` 硬件级 AES-IGE 加速与 `FloodWait` 可取消退避。
-- **Telegraph / Teletype 连载爬虫**：原生支持直接粘贴或从频道封面/评论正文/内联按钮中自动提取 `telegra.ph`、`graph.org`、`teletype.in` 链接，自动跟随「下一话」连载链并在 `telegra.ph` ↔ `graph.org` 之间故障切换。
-- **稳健防漏页机制**：大小文件（≥5 MB）自动分批调优并发（小图低线程防限流、大文件多线程提速），支持相册多锚点探测、0 字节/短文件清理与按缺失消息 ID 增量补漏重试。
+## 第一次运行
 
-### 2. `E:\TG_Comics` 10 分类本地 SQLite 资源库
-- 基于 SQLite WAL 索引（`_library.db`）与自动封面缩略图（`_thumbs/`），下载即入库，默认按内容类型、标题、系列与关键词智能归入 **10 大分类**：
-  - `动漫番剧\` · `视频影视\` · `电子小说\` · `全彩条漫\` · `同人本\` · `图集画册\` · `连载漫画\<系列名>\` · `单行本\` · `短篇漫画\` · `未分类\`
-- 支持 **4 种归类策略**（智能分类 / 按频道 / 按作者 / 按年月），可在 Web 设置里自定义 `categories.json` 规则。
-- 内置 **扫描存量目录入库**、**一键整理未分类**、**按来源与规范化标题查重** 与 **孤立缓存/缩略图清理**；目录结构兼容 Komga / Kavita / Mihon。
-
-### 3. CBZ（`ComicInfo.xml`）与低内存无损 PDF 打包
-- **图片文件夹 / CBZ / PDF 任选**：漫画支持保留原图文件夹、打包 `ZIP_STORED` 零解压 `.cbz`（内嵌 Anansi v2.0 标准 `ComicInfo.xml`，自动写入标题/系列/作者/标签/阅读方向与封面标记）及基于 `img2pdf` 的低内存无损 `.pdf`（无重压缩，大部头漫画不爆内存，缺包时自动回退 Pillow）。
-- **SHA-256 页面去重 + 原子落盘**：自动剔除重复页与损坏图片；大视频优先同卷硬链接、跨卷临时复制后原子发布，避免二次拷贝或残缺半成品；视频与小说原样保存，不生成空 CBZ/PDF。
-
-### 4. 内置三大 Web 阅读器 / 播放器 & 手机扫码看漫
-- **全屏漫画阅读器**：支持目录与 `.cbz` 零解压直读，提供 **条漫无缝竖滚** / **单页翻页（左→右 / 日漫右→左）**、快捷键（`←/→`、`A/D`、`Space`、`M`、`F`、`Esc`）与本地页码记忆。
-- **HTML5 流式视频播放器**：后端完整实现 HTTP `Range` (`206 Partial Content`) 与 `HEAD`，电脑及同 Wi-Fi 手机浏览器均可流畅拖动进度条，支持多集选集与原文件下载。
-- **在线小说阅读器（TXT / MD / EPUB）**：自动识别 UTF-8 / GB18030 / GBK / Big5 / UTF-16 编码；纯 Python 内置 `.epub` 解析器自动提取封面与章节目录，支持主题/字号调节与键盘切章。
-- **手机局域网扫码看片/看漫**：默认仅监听本机 `127.0.0.1:18666`；按需开启「局域网共享」或 `--lan` 后，可生成二维码供同 Wi-Fi 手机/平板只读访问。
-
-### 5. 实时 GB / 数量自动停止限额 & 断电队列恢复
-- 主界面直接配置 **下满指定 GB 自动停**（快捷 `1G / 5G / 10G`）与 **下满指定张数/个数自动停**（快捷 `100 / 300`），支持 `立即停全部` / `下完当前这部再停` 及 `整轮累计` / `单任务` 作用域，触达限额安全保留完整文件并暂停队列。
-- 任务卡片实时显示下载速率（`MB/s`）与 ETA；异常退出或断电时自动保存未完成队列，重启后一键恢复。
-
-### 6. 4 种高效下载工作流
-1. **📋 剪贴板自动监听**：开启监听后在 Telegram 桌面端右键「复制消息链接」，后台自动识别并入队，触达限额自动暂停。
-2. **⭐ 手机收藏夹同步**：手机端刷到资源转发或直发至 Saved Messages，电脑端一键拉取未下载项（兼容转发链接与 `tg://saved/<id>` 直存媒体）批量入队。
-3. **📡 频道批量选下 & 追更订阅**：按条数（30/60/100）或时间（7/30 天）翻页深扒频道帖子，支持类型筛选与已下载标记；收藏常追频道至 `data/subscriptions.json`，一键检查增量新帖。
-4. **✏️ 批量 / 范围链接直贴**：支持多行粘贴、拖入 `.txt` 清单及范围语法 `https://t.me/channel/100-120`（私密频道 `https://t.me/c/123456/10-20`）与 Telegraph/Teletype 链接。
-
-### 7. 免登录「一键试用中心」
-首次启动无需登录 Telegram，点击顶部 **「🎯 一键试用」** 即可体验完整闭环：
-- **1 秒生成全能体验库**：合成高清漫画、全彩条漫、2 集可播放 MP4 番剧与带封面 4 章 EPUB/TXT 小说，立即体验阅读器与播放器。
-- **公网 Telegraph 实网试跑 & 2 张自动停限额演练**：通过当前代理验证真实下载、分类、CBZ+PDF 打包与防爆盘限额。
-- **环境一键体检 & 隔离清空**：自动检测代理、`tdl`、E 盘空间、加速包与登录态；所有试用作品带独立标签，一键清空绝不误删真实下载内容。
-
----
-
-## 项目架构 / Architecture
-
-```text
-tg-comic-dl/
-├── 启动漫画下载器.bat             # Windows 一键启动 Web UI（默认 http://127.0.0.1:18666）
-├── 首次登录Telegram(扫码).bat     # 首次引导 tdl 扫码 / 验证码 / Desktop 导入登录
-├── requirements.txt               # Python 依赖清单
-├── config.example.json            # 脱敏配置模板（首次启动自动生成本地 config.json）
-├── LICENSE                        # MIT 协议
-├── assets/
-│   └── app.ico                    # 桌面快捷方式自定义图标
-├── bin/
-│   └── .gitkeep                   # 将下载的 iyear/tdl 二进制放置于 bin/tdl.exe
-├── web/
-│   └── index.html                 # 零外部依赖单文件 Web UI（下载队列 / 资源库 / 三大阅读器 / 试用中心）
-├── src/
-│   ├── server.py                  # 本地 HTTP 服务、REST API、HTTP Range 流式服务与 CLI 入口
-│   ├── jobs.py                    # 配置持久化、队列调度、速率/ETA、GB/数量限额与中断恢复
-│   ├── tdl_engine.py              # tdl 内核调用、评论锚点探测、分批并发与按消息增量补漏
-│   ├── telethon_engine.py         # Telethon 回退引擎（支持未加入私密讨论组与 FloodWait 退避）
-│   ├── telegraph.py               # telegra.ph / graph.org / teletype.in 连载抓取与镜像切换
-│   ├── parser.py                  # 链接/范围/按钮 URL 提取、评论媒体筛选与封面识别
-│   ├── categorizer.py             # 10 分类智能规则引擎（支持 4 种模式与自定义 categories.json）
-│   ├── packager.py                # 图像完整性校验、SHA-256 去重、CBZ(ComicInfo.xml) 与低内存 PDF
-│   ├── library.py                 # SQLite WAL 索引、封面缩略图、CBZ/目录分页直读与查重清理
-│   ├── epub_reader.py             # 纯 Python EPUB 分章解析器与多编码 TXT/MD 阅读引擎
-│   ├── channels.py                # 已订阅频道批量浏览、服务端筛选与收藏夹同步
-│   ├── subscriptions.py           # 频道追更游标管理与增量查新
-│   ├── clipboard_watch.py         # Windows 剪贴板自动监听（含 64 位长度与 4 MiB 安全上限）
-│   ├── trial.py                   # 免登录试用中心（体验库生成、实网试跑、环境诊断与安全清理）
-│   ├── proxy_detect.py            # Windows 系统代理自动检测
-│   ├── shortcut.py                # Windows 桌面快捷方式一键生成
-│   └── storage.py                 # 同目录临时文件原子替换工具
-├── tests/                         # 201 项 Python 单元测试 + 4 项 Node.js UI 测试 + 本地性能基准
-└── docs/
-    ├── audit-2026-12-19.md        # 深度代码审计、稳定性修复与基准验收报告
-    └── github_research.md         # 开源下载器/漫画库调研与架构设计文档
-```
-
----
-
-## 快速部署与安装 / Setup
-
-### 环境要求
-- **操作系统**：Windows 10 / 11 (x64)
-- **Python**：3.9+（推荐 3.9 – 3.12）
-- **下载内核**：[`iyear/tdl`](https://github.com/iyear/tdl/releases) Windows x64 可执行文件
-- **可选**：Node.js 18+（仅运行前端行为测试 `tests/test_ui.js` 时需要）
-
-### 1. 克隆仓库并安装 Python 依赖
+准备 Windows 10/11、[Python](https://www.python.org/downloads/windows/) 和 Git。推荐 64 位 Python 3.11，兼容 3.9。打开 PowerShell 执行以下命令。首次安装需要联网。
 
 ```powershell
 git clone https://github.com/jjh-python667/tg-comic-dl.git
 cd tg-comic-dl
-
-# 创建并激活项目虚拟环境
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\pip.exe install -r requirements.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+.\.venv\Scripts\python.exe -m src.server
 ```
 
-> **提示**：Windows + Python 3.9/3.10 会通过 `requirements.txt` 自动安装 `cryptg<0.6` 预编译加速轮子；若使用 Python 3.11+，可按需运行 `.\.venv\Scripts\pip.exe install cryptg` 加速 Telethon。
+以后可双击 [启动漫画下载器.bat](启动漫画下载器.bat)。浏览器默认打开 [127.0.0.1:18666](http://127.0.0.1:18666)，端口占用时以终端打印的地址为准。
 
-### 2. 下载 `tdl.exe` 放入 `bin/`
+1. **先试读。** 在空队列中选「加载本地示例包」，或点「一键试用 → 生成本地示例包」。点《晴空物语》的封面，用左右键翻页，按 `Esc` 返回。「一键清空全部试用」只处理标记为试用的项目。
+2. **选好目录。** 首次启动使用项目下的 `downloads/`。可在「高级设置」更改，新设置不会自动搬迁已有文件。程序会生成 `config.json`，无需手动复制[示例配置](config.example.json)。
+3. **按需登录。** 用「扫码登录」或双击 [首次登录Telegram(扫码).bat](首次登录Telegram%28扫码%29.bat)，在手机「设置 → 设备 → 连接桌面设备」授权。只处理有权访问和保存的内容。
 
-1. 前往 [`iyear/tdl` Releases](https://github.com/iyear/tdl/releases) 下载最新 Windows 压缩包（例如 `tdl_Windows_64bit.zip`）。
-2. 将其中的 `tdl.exe` 解压放置到项目目录的 **`bin\tdl.exe`**（也可将其加入系统 `PATH`）。
+安装脚本仅在缺少对应文件时创建 `.venv`、安装 [Python 依赖](requirements.txt)、下载并校验 [iyear/tdl v0.20.4](https://github.com/iyear/tdl/releases/tag/v0.20.4)。已有虚拟环境只检查导入。已有 `bin/tdl.exe` 和 `config.json` 保持原样。可追加 `-SkipTdl` 仅安装 Python 环境，或用 `-Python "python.exe"` 选择解释器。
 
-### 3. （可选）初始化配置文件
+## 选择下载方式
 
-首次启动会自动检测 Windows 系统代理（如 `http://127.0.0.1:7897`）并生成本地 `config.json`。如需提前自定义：
+| 场景 | 入口 | 操作 |
+| --- | --- | --- |
+| 正在电脑上浏览 | 剪贴板自动监听 | 主动开启，复制消息链接后入队，用完可关闭 |
+| 手机上暂存了多条资源 | 从收藏夹拉取 | 读取 Saved Messages 中的链接和直存媒体，选择后入队 |
+| 同一个频道持续更新 | 频道批量选下、追更检查 | 按条数或时间浏览，订阅后增量检查新帖 |
+| 已有清单 | 直接粘贴或拖入 TXT | 每行一个链接，支持 `https://t.me/example_series/101-108` 的范围写法 |
+
+可按漫画、动漫视频、小说筛选。GB 和文件数上限可同时设置，先触达的限制生效，`0` 表示不限。选择「整轮累计」或「单个任务」，再决定立即停或等当前作品完成。中断后可恢复未完成队列。
+
+## 从下载到阅读
+
+```mermaid
+flowchart LR
+  A[链接或订阅] --> B[队列与限额]
+  B --> C[tdl 或 Telethon]
+  B --> D[Telegraph / Teletype]
+  C --> E[去重与分类]
+  D --> E
+  E --> F[文件夹 / CBZ / PDF / 原文件]
+  F --> G[(SQLite 索引)]
+  G --> H[本机阅读器]
+  G --> I[可选局域网只读访问]
+```
+
+![试用资源库的小说、视频、条漫和单页漫画封面及分类筛选](docs/screenshots/library.webp)
+
+- **漫画**可保留原图、生成带 `ComicInfo.xml` 的 CBZ 或导出 PDF。支持竖滚、左右翻页、日漫方向和进度记忆。
+- **视频**保留原文件，支持 HTTP Range 拖动播放。**小说**支持 TXT、Markdown 和 EPUB 分章阅读。
+- **资源库**提供十类默认分类，可按频道、作者、年月或智能规则归档，还能扫描目录、查重和清理缓存。
+
+![内置单页阅读器完整显示合成示例晴空物语的第二页](docs/screenshots/reader.webp)
+
+截图来自隔离目录的 1280 × 800 无头 Edge。链接、容量和书库均为演示数据。
+
+## 常见问题
+
+**提示找不到 tdl 或初始化中途失败？**
+
+在仓库根目录重跑安装脚本。若已有环境缺包，先执行 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。下载受阻时可手动从上述官方 Release 选取对应 Windows ZIP，核对 SHA-256 后将 `tdl.exe` 放进 `bin/`。校验不符请停止安装。
+
+**已登录却无法读取频道？**
+
+先用「一键试用」中的环境体检核对代理与登录状态，再确认账号的频道权限。自动模式优先使用 tdl，已单独配置并登录 Telethon 时可在部分会话错误下回退。请勿公开配置、会话文件、代理地址或二维码。
+
+**怎样在手机上阅读？**
+
+默认只监听回环地址。在可信 Wi-Fi 下用 `.\.venv\Scripts\python.exe -m src.server --lan` 启动。局域网客户端只能读，仍可获取媒体文件。请勿暴露到公网。不再共享时关闭服务并按默认方式重启。
+
+**可以用命令行吗？**
+
+`.\.venv\Scripts\python.exe -m src.server --help` 显示选项。`--cli` 接收一个或多个链接，可与 `--max-gb 5 --max-files 300 --media-mode comic` 合用。`--no-browser` 关闭自动打开网页。
+
+## 本地验证
+
+安装 Python 依赖后，使用 Node.js 22 运行前端测试和资源检查。无需登录 Telegram。
 
 ```powershell
-Copy-Item config.example.json config.json
+.\.venv\Scripts\python.exe -m compileall -q src tests
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+node tests/test_ui.js
+node scripts/check-assets.mjs
 ```
 
-### 4. 登录 Telegram 并启动
+[早期工程调研](docs/github_research.md) · [历史审计与性能基准](docs/audit-2026-12-19.md) · [CI 配置](.github/workflows/ci.yml)
 
-1. **免登录体验**：直接双击 [`启动漫画下载器.bat`](启动漫画下载器.bat)，浏览器打开 `http://127.0.0.1:18666` 后点击右上角 **「🎯 一键试用」**。
-2. **首次登录 Telegram**：双击 [`首次登录Telegram(扫码).bat`](首次登录Telegram(扫码).bat)（或在网页右上角点「扫码登录」），用手机 Telegram → **设置 → 设备 → 连接桌面设备** 扫码授权（只需一次，免填 API；也支持传参 `code` 手机号验证或 `desktop` 直接导入 Telegram Desktop 会话）。
-3. **创建桌面快捷方式**：在网页右上角点击 **「🖥 桌面快捷方式」**，或执行：
-   ```powershell
-   .\.venv\Scripts\python.exe -m src.shortcut
-   ```
-4. **命令行模式（CLI）**：
-   ```powershell
-   # 开启局域网手机扫码看漫（监听 0.0.0.0:18666）
-   .\.venv\Scripts\python.exe -m src.server --lan
-
-   # 直接命令行下载并设置 5 GB / 200 文件自动停限额
-   .\.venv\Scripts\python.exe -m src.server --cli "https://t.me/your_channel/100-105" --max-gb 5 --max-files 200 --media-mode all
-   ```
-
----
-
-## 审计优化与本地性能基准 / Audit & Benchmarks
-
-项目经过一轮系统性代码审计与 Codex 深度优化（详见 [docs/audit-2026-12-19.md](docs/audit-2026-12-19.md)），涵盖评论空锚点与相册封面去误判、FloodWait 冷却共享、SQLite 路径索引与分页查询、目录/EPUB 缓存、原子写入落盘、局域网只读隔离与前端弹窗无障碍焦点管理。
-
-### 自动化测试验证
-
-```powershell
-# 运行 201 项 Python 单元测试 / 集成测试 / 回归测试（默认开启警告检查，0 警告通过）
-.\.venv\Scripts\python.exe -W default -m unittest discover -s tests
-
-# 运行 4 项前端交互行为测试
-node --test tests/test_ui.js
-
-# 运行可复现本地性能基准
-.\.venv\Scripts\python.exe -m tests.bench_local
-```
-
-### 本地性能基准（3,000 条库记录 / 350 个文件，取中位数）
-
-| 本地操作 | 优化前 (ms) | 优化后 (ms) | 提升倍数 |
-| :--- | ---: | ---: | ---: |
-| 200 条频道来源未命中查询 | 1818.94 | **21.04** | **86.5×** |
-| 试用项统计 | 55.92 | **7.05** | **7.9×** |
-| 新路径入库 | 984.48 | **9.18** | **107.2×** |
-| 350 文件下载进度快照 | 101.62 | **1.20** | **84.7×** |
-| 连续读取其中 12 页 | 1326.27 | **59.64** | **22.2×** |
-
----
-
-## 安全与隐私说明 / Security Notes
-
-- **默认仅本机访问**：Web 服务默认绑定 `127.0.0.1:18666`。仅在主动勾选「局域网共享」或使用 `--lan` 时开放局域网访问；局域网模式严格执行 **只读边界**——隐藏本机绝对路径与凭证字段、校验来源与 `Host`、禁止远程触发重新打包（返回 `403`）或修改/删除本地库。
-- **输入与归档安全**：删除接口严格校验布尔值 `delete_files`；拒绝超过 `1 MiB` 的 API 请求体与超过 `4 MiB` 的剪贴板内容；针对异常压缩包实施单图 `96 MiB`、整本解包缓存 `4 GiB`、`ComicInfo.xml` `4 MiB` 限制及路径穿越防护。
-- **本地隐私隔离**：`.gitignore` 已默认排除 `config.json`、`*.session*`、`data/`、`downloads/`、`*.db*`、`.venv/` 与 `bin/*.exe`，请勿将个人代理配置、Telegram 会话或 `telethon_api_hash` 提交到公共仓库。
-
----
-
-## 致谢与协议 / Credits & License
-
-- 底层下载与协议生态致谢：[`iyear/tdl`](https://github.com/iyear/tdl)、[`Telethon`](https://github.com/LonamiWebs/Telethon)、[`img2pdf`](https://gitlab.mister-muffin.de/josch/img2pdf)、[`Anansi ComicInfo.xml`](https://github.com/anansi-project/comicinfo)。
-- 本项目基于 [MIT License](LICENSE) 开源；仅供个人学习与本地媒体整理归档使用，请遵守所在地区法律法规及目标频道/平台的服务条款。
+本项目源码采用 [MIT](LICENSE)。[tdl](https://github.com/iyear/tdl) 是独立运行的外部程序，按其 [AGPL-3.0 许可](https://github.com/iyear/tdl/blob/master/LICENSE) 分发，本仓库及 Release 源码包不内置该程序。

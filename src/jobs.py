@@ -80,41 +80,8 @@ def _norm_path_key(path: Any) -> str:
 
 
 def _default_output_dir(project_root: Path) -> str:
-    """Default storage directory: E:\\TG_Comics (fallback to project/downloads only if E: is absent)."""
-    target = Path(DEFAULT_LIBRARY_ROOT)
-    drive = target.drive
-    if drive:
-        drive_root = Path(drive + os.sep)
-        if drive_root.exists():
-            return str(target)
-    elif target.parent.exists():
-        return str(target)
-    return str((project_root / "downloads").resolve())
-
-
-def _is_legacy_downloads_path(raw_output_dir: str, project_root: Path) -> bool:
-    """Detect legacy `<project>/downloads` paths so existing config.json auto-migrates to E:\\TG_Comics."""
-    val = (raw_output_dir or "").strip()
-    if not val:
-        return True
-    low_raw = val.replace("/", "\\").rstrip("\\").lower()
-    if low_raw in ("downloads", ".\\downloads"):
-        return True
-    p = Path(val)
-    if not p.is_absolute():
-        p = (project_root / p).resolve()
-    else:
-        try:
-            p = p.resolve()
-        except OSError:
-            pass
-    legacy_local = _norm_path_key(project_root / "downloads")
-    if _norm_path_key(p) == legacy_local:
-        return True
-    norm_str = str(p).replace("/", "\\").rstrip("\\").lower()
-    if norm_str.endswith("\\tg-comic-dl\\downloads"):
-        return True
-    return False
+    """Keep new libraries inside this checkout, independent of mounted drives."""
+    return str((project_root / DEFAULT_LIBRARY_ROOT).resolve())
 
 
 @dataclass
@@ -343,9 +310,9 @@ class ConfigStore:
             if str(defaults.get("engine") or "").lower() == "tdl":
                 defaults["engine"] = "auto"
 
-        # Auto-migrate legacy `<project>/downloads` output_dir to `E:\TG_Comics`
+        # Resolve relative paths against the project, preserving explicit library locations.
         raw_out = str(defaults.get("output_dir") or "").strip()
-        if _is_legacy_downloads_path(raw_out, self.project_root):
+        if not raw_out:
             defaults["output_dir"] = default_dir
         else:
             out_path = Path(raw_out)

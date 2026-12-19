@@ -1,7 +1,7 @@
 {
-  "output_dir": "E:\\TG_Comics",
+  "output_dir": "downloads",
   "classification_mode": "smart",
-  "proxy": "http://127.0.0.1:7897",
+  "proxy": "",
   "include_cover": true,
   "only_images_and_comics": true,
   "include_archives": true,

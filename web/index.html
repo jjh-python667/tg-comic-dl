@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>纸飞机评论区漫画一键下载器 · E盘资源库（漫画/动漫/视频/小说）</title>
+  <title>纸飞机评论区漫画一键下载器 · 本地资源库（漫画/动漫/视频/小说）</title>
   <link rel="icon" href="/favicon.ico" />
   <style>
     :root {
@@ -1118,7 +1118,7 @@
       word-break: break-all;
     }
 
-    /* ---------------- Tab 2: E: Drive Library Gallery ---------------- */
+    /* ---------------- Tab 2: Local Library Gallery ---------------- */
     .lib-toolbar {
       display: flex;
       flex-wrap: wrap;
@@ -1436,6 +1436,13 @@
     }
     .reader-overlay.open { display: flex; }
 
+    /* In paged mode the image must fit between both toolbars, including wrapped controls. */
+    .reader-overlay.paged:not(.hud-hidden) .reader-hud-top,
+    .reader-overlay.paged:not(.hud-hidden) .reader-hud-bottom {
+      position: relative;
+      flex: none;
+    }
+
     .reader-hud-top, .reader-hud-bottom {
       position: fixed;
       left: 0;
@@ -1520,7 +1527,7 @@
     /* Paged Single-Page Reader */
     .reader-paged {
       width: 100%;
-      height: 100vh;
+      height: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1530,7 +1537,8 @@
     }
     .reader-paged img {
       display: block;
-      max-height: 100vh;
+      margin: auto;
+      max-height: 100%;
       max-width: 100vw;
       object-fit: contain;
       transition: transform 0.12s ease;
@@ -2266,14 +2274,14 @@
         </div>
         <div>
           <h1>纸飞机评论区漫画一键下载器</h1>
-          <p>支持评论区漫画 · 动漫番剧 · 视频 · 小说 · 自动归类至 E:\TG_Comics</p>
+          <p>支持评论区漫画 · 动漫番剧 · 视频 · 小说 · 自动归类到本地资源库</p>
         </div>
       </div>
       <div class="status-bar">
         <span id="loginPill" class="pill warn"><span class="dot"></span><span id="loginText">检测登录...</span></span>
-        <span id="drivePill" class="pill info clickable" onclick="switchTab('library')" title="点击查看 E 盘资源库">
+        <span id="drivePill" class="pill info clickable" onclick="switchTab('library')" title="点击查看本地资源库">
           <span class="dot"></span>
-          <span id="driveText">E:\TG_Comics · 加载中</span>
+          <span id="driveText">downloads · 加载中</span>
         </span>
         <span id="quotaTopWrap" class="pill info quota-top-wrap hidden" title="当前自动停止限额与已下载进度">
           <span class="dot"></span>
@@ -2283,16 +2291,20 @@
         <span id="proxyPill" class="pill"><span class="dot"></span><span id="proxyText">代理：检测中</span></span>
         <button id="trialCenterBtn" class="btn sm trial-trigger" onclick="openTrialModal()" title="免登录一键体验全能示例库、实网试下 Telegraph 漫画与环境体检">🎯 一键试用</button>
         <button id="shortcutBtn" class="btn sm" onclick="createDesktopShortcut()" title="在 Windows 桌面生成一键启动快捷方式">🖥 桌面快捷方式</button>
-        <button class="btn primary sm" onclick="launchLogin('qr')">扫码登录</button>
-        <button class="btn sm" onclick="openOutputFolder()">打开 E 盘图库</button>
+        <button id="headerLogin" class="btn primary sm" onclick="launchLogin('qr')">扫码登录</button>
+        <button class="btn sm" onclick="openOutputFolder()">打开本地图库</button>
       </div>
     </header>
 
     <!-- First-time Login Banner -->
     <div id="loginBanner" class="banner hidden">
-      <div>
+      <div id="missingTdl" hidden>
+        <strong>尚未安装 tdl，可先试用本地示例库。</strong>
+        下载 Telegram 资源前，在项目根目录运行 <code>powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1</code> 并刷新。
+      </div>
+      <div id="loginHelp">
         <strong>tdl 未登录，频道选取和收藏夹同步需要登录。</strong>
-        点击「扫码登录」，在弹出窗口用手机纸飞机 <code>设置 → 设备 → 连接桌面设备</code> 扫码即可，无需配置 API（未登录也可直接点「免登录一键试用」体验全部功能）。
+        手机打开「设置 → 设备 → 连接桌面设备」扫码。也可以先加载本地示例包。
       </div>
       <div class="banner-actions">
         <button class="btn success sm" onclick="openTrialModal()">🎯 免登录一键试用</button>
@@ -2311,7 +2323,7 @@
           <span id="activeJobsBadge" class="seg-count" style="display:none">0</span>
         </button>
         <button id="tabBtnLibrary" class="seg-btn" role="tab" aria-selected="false" onclick="switchTab('library')">
-          <span>📚 E盘资源库</span>
+          <span>📚 本地资源库</span>
           <span id="libCountBadge" class="seg-count">0</span>
         </button>
       </div>
@@ -2367,7 +2379,7 @@
       <!-- Live Clipboard Auto-Watcher Status Strip -->
       <div id="clipboardLiveStrip" class="clip-strip hidden">
         <div class="clip-strip-main">
-          <span id="clipboardLiveText">📋 剪贴板自动监听已开启：在纸飞机复制链接将自动下载至 E:\TG_Comics</span>
+          <span id="clipboardLiveText">📋 剪贴板自动监听已开启：在纸飞机复制链接将自动下载至资源库</span>
           <div id="clipboardRecentList" class="clip-recent-list"></div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -2387,7 +2399,7 @@
           <div class="guide-item">
             <span class="guide-num">1</span>
             <div>
-              <strong>📋 剪贴板自动监听（推荐最省事）</strong>：点亮上方「剪贴板自动监听」→ 在电脑纸飞机右键帖子「复制消息链接」，自动入队下载到 <code>E:\TG_Comics</code>，不用切回来粘贴。
+              <strong>📋 剪贴板自动监听（推荐最省事）</strong>：点亮上方「剪贴板自动监听」→ 在电脑纸飞机右键帖子「复制消息链接」，自动入队下载到资源库，不用切回来粘贴。
             </div>
           </div>
           <div class="guide-item">
@@ -2537,14 +2549,14 @@
           <!-- Collapsible Advanced Settings -->
           <details id="settingsPanel" class="settings">
             <summary>
-              <span>⚙️ 高级设置（E盘目录 / 自动分类 / 代理 / 引擎 / 手机局域网）</span>
+              <span>⚙️ 高级设置（本地目录 / 自动分类 / 代理 / 引擎 / 手机局域网）</span>
               <span style="font-size:12px;color:var(--muted);font-weight:400;">展开配置 ▾</span>
             </summary>
             <div class="settings-grid">
               <div class="field full">
-                <label>E 盘漫画书库保存目录</label>
+                <label>本地漫画书库保存目录</label>
                 <div class="inline-group">
-                  <input id="cfgOutputDir" type="text" placeholder="E:\TG_Comics" />
+                  <input id="cfgOutputDir" type="text" placeholder="downloads" />
                   <button class="btn sm" onclick="openOutputFolder()">打开目录</button>
                 </div>
               </div>
@@ -2677,7 +2689,7 @@
               <div>还没有下载任务。<br />在左侧粘贴帖子链接（漫画 / 动漫 / 视频 / 小说）并点击「一键下载」即可；还没登录 Telegram 也可直接试玩：</div>
               <div class="empty-trial-actions">
                 <button type="button" class="btn primary sm" onclick="runLiveTrialDownload('full')">🚀 免登录实网试下漫画</button>
-                <button type="button" class="btn success sm" onclick="seedTrialLibrary()">✨ 1秒加载全能体验库</button>
+                <button type="button" class="btn success sm" onclick="seedTrialLibrary()">✨ 加载本地示例包</button>
               </div>
             </div>
           </div>
@@ -2685,7 +2697,7 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 2: E盘资源库 (Comics + Anime/Videos + Novels) ==================== -->
+    <!-- ==================== TAB 2:本地资源库 (Comics + Anime/Videos + Novels) ==================== -->
     <section id="tabLibrary" class="tab-panel">
       <!-- Sticky Safe-Cleanup Trial Bar (shown whenever trial_count > 0) -->
       <div id="trialCleanupBar" class="trial-cleanup-bar hidden" role="status">
@@ -2706,14 +2718,14 @@
           <span class="pill" id="libStatVideosPill" style="display:none"><span id="libStatVideos">0 视频</span></span>
           <span class="pill" id="libStatNovelsPill" style="display:none"><span id="libStatNovels">0 小说</span></span>
           <span class="pill"><span id="libStatSize">0 MB</span></span>
-          <span class="pill info"><span id="libStatFree">E盘剩余 --</span></span>
+          <span class="pill info"><span id="libStatFree">磁盘剩余 --</span></span>
         </div>
         <div class="lib-actions">
-          <button id="scanBtn" class="btn sm" onclick="scanLibrary()">🔄 扫描 E 盘入库</button>
+          <button id="scanBtn" class="btn sm" onclick="scanLibrary()">🔄 扫描目录入库</button>
           <button id="organizeBtn" class="btn sm" onclick="organizeUncategorized()">✨ 一键智能归类未分类</button>
           <button id="cleanupCacheBtn" class="btn sm" onclick="cleanupLibraryCache()">🧹 清理缓存</button>
           <button id="findDuplicatesBtn" class="btn sm" onclick="openDuplicatesModal()">🔍 查重</button>
-          <button class="btn sm" onclick="openOutputFolder()">📂 打开 E:\TG_Comics</button>
+          <button class="btn sm" onclick="openOutputFolder()">📂 打开资源库</button>
         </div>
       </div>
 
@@ -2735,7 +2747,7 @@
       </div>
 
       <div id="comicGrid" class="comic-grid">
-        <div class="empty" style="grid-column:1/-1;">正在加载 E 盘资源库（E盘漫画库）...</div>
+        <div class="empty" style="grid-column:1/-1;">正在加载本地资源库...</div>
       </div>
       <div id="libMore" hidden style="text-align:center;margin:16px">
         <button type="button" class="btn" onclick="loadLibraryComics(true)">加载更多资源</button>
@@ -2870,7 +2882,7 @@
       </div>
       <p id="moveComicName" class="hint" style="margin-bottom:12px;"></p>
       <div class="field">
-        <label>目标分类（将自动同步移动 E 盘里的文件夹/CBZ/PDF）</label>
+        <label>目标分类（将自动同步移动资源库中的文件夹/CBZ/PDF）</label>
         <select id="moveCatSelect"></select>
       </div>
       <div class="field" style="margin-top:10px;">
@@ -2933,7 +2945,7 @@
       <p id="deleteComicName" class="hint"></p>
       <label class="check" style="margin-top:8px;padding:10px 12px;border-radius:10px;background:rgba(244,63,94,0.08);border:1px solid rgba(244,63,94,0.28);color:#fecdd3;">
         <input id="deleteFilesCheck" type="checkbox" />
-        <span>同时永久删除 E 盘上的文件夹、CBZ 与 PDF 文件（不可恢复）</span>
+        <span>同时永久删除本地文件夹、CBZ 与 PDF 文件（不可恢复）</span>
       </label>
       <div class="modal-foot">
         <button class="btn ghost sm" onclick="closeModal('deleteModal')">取消</button>
@@ -3186,18 +3198,18 @@
     </div>
   </div>
 
-  <!-- ==================== Modal: Library Duplicates Inspector (E盘查重) ==================== -->
+  <!-- ==================== Modal: Library Duplicates Inspector (本地查重) ==================== -->
   <div id="duplicatesModal" class="modal-backdrop" onclick="onBackdropClick(event, 'duplicatesModal')">
     <div class="modal wide">
       <div class="modal-head">
-        <h3>🔍 E 盘资源库查重</h3>
+        <h3>🔍 本地资源库查重</h3>
         <button class="modal-close" onclick="closeModal('duplicatesModal')">×</button>
       </div>
       <div class="picker-toolbar">
         <span id="dupModalSummary" style="color:var(--text-soft);font-weight:600;">正在扫描重复项...</span>
         <label class="check" style="font-size:12px;color:#fecdd3;">
           <input id="dupDeleteFilesCheck" type="checkbox" checked />
-          <span>删除重复项时同时清理 E 盘本地文件</span>
+          <span>删除重复项时同时清理本地文件</span>
         </label>
       </div>
       <div id="dupGroupsList" class="picker-list" style="max-height:430px;">
@@ -3233,11 +3245,11 @@
       <div class="trial-action-grid">
         <button id="trialSeedBtn" type="button" class="trial-card-btn tone-seed" onclick="seedTrialLibrary({ fromModal: true })">
           <div class="trial-card-top">
-            <span class="trial-card-title">✨ 1秒生成全能体验库</span>
+            <span class="trial-card-title">✨ 生成本地示例包</span>
             <span class="badge done">离线秒开</span>
           </div>
           <div class="trial-card-desc">
-            一键在 E 盘生成高清漫画 + 全彩条漫 + 可播放动漫 MP4（2集）+ 带封面 4 章 EPUB/TXT 小说，生成后自动跳到「E盘资源库」立即可读可看可播！
+            一键在本地生成高清漫画 + 全彩条漫 + 可播放动漫 MP4（2集）+ 带封面 4 章 EPUB/TXT 小说，生成后自动跳到「本地资源库」立即可读可看可播！
           </div>
         </button>
 
@@ -3576,6 +3588,7 @@
     // =========================================================================
     function switchTab(tab) {
       currentTab = tab;
+      document.getElementById("loginBanner").style.display = tab === "library" ? "none" : "";
       document.getElementById("tabDownload").classList.toggle("active", tab === "download");
       document.getElementById("tabLibrary").classList.toggle("active", tab === "library");
       document.getElementById("tabBtnDownload").classList.toggle("active", tab === "download");
@@ -3606,11 +3619,19 @@
       const tlSession = eng !== "tdl" && data.telethon_logged_in &&
         Boolean(cfg.telethon_api_id && cfg.telethon_api_hash);
       const verified = eng !== "telethon" && data.tdl_logged_in;
+      const missing = data.tdl_login_state === "missing";
+      document.getElementById("missingTdl").hidden = !missing;
+      document.getElementById("loginHelp").hidden = missing;
+      document.querySelectorAll("#headerLogin, #loginBanner .banner-actions button:not(:first-child)").forEach(btn => {
+        btn.style.display = missing ? "none" : "";
+      });
       pill.className = verified ? "pill ok" : "pill warn";
       if (verified) {
         text.textContent = "Telegram 已登录";
       } else if (eng === "telethon") {
         text.textContent = tlSession ? "Telethon 会话待验证" : "请在高级设置登录 Telethon";
+      } else if (missing) {
+        text.textContent = "未安装 tdl";
       } else if (data.tdl_login_state === "checking") {
         text.textContent = "正在验证 Telegram 登录…";
       } else if (data.tdl_login_state === "unknown") {
@@ -3709,7 +3730,9 @@
     }
 
     function renderDriveBadge(summary) {
-      const rootLabel = (summary.library_root || "E:\\TG_Comics").replace(/\\+$/, "");
+      const root = (summary.library_root || "downloads").replace(/[\\/]+$/, "");
+      const rootLabel = root.split(/[\\/]/).pop() || root;
+      document.getElementById("driveText").title = root;
       const freeTxt = summary.disk_free_bytes ? `剩余 ${formatBytes(summary.disk_free_bytes)}` : "";
       document.getElementById("driveText").textContent =
         `${rootLabel} · ${summary.total_comics || 0} 部` + (freeTxt ? ` · ${freeTxt}` : "");
@@ -3911,7 +3934,7 @@
       const data = await api("/api/status");
       const cfg = data.config || {};
       document.getElementById("cfgProxy").value = cfg.proxy || "";
-      document.getElementById("cfgOutputDir").value = cfg.output_dir || "E:\\TG_Comics";
+      document.getElementById("cfgOutputDir").value = cfg.output_dir || "downloads";
       document.getElementById("cfgClassifyMode").value = cfg.classification_mode || "smart";
       document.getElementById("cfgEngine").value = cfg.engine || "auto";
       document.getElementById("cfgThreads").value = cfg.threads || 1;
@@ -4042,7 +4065,7 @@
     }
 
     async function openOutputFolder(specificPath = "") {
-      const target = specificPath || document.getElementById("cfgOutputDir").value.trim() || "E:\\TG_Comics";
+      const target = specificPath || document.getElementById("cfgOutputDir").value.trim() || "downloads";
       const res = await api("/api/open-folder", { method: "POST", body: JSON.stringify({ path: target }) });
       if (!res.ok) showToast(res.message || "打开失败");
     }
@@ -4349,7 +4372,7 @@
         activeBadge.style.display = "none";
       }
 
-      // Detect newly completed/quota-saved jobs to refresh E: Drive library counts automatically
+      // Detect newly completed/quota-saved jobs to refresh Local library counts automatically
       const currentDoneIds = new Set(
         (jobs || []).filter(j => j.status === "done" || j.status === "stopped_quota").map(j => j.id)
       );
@@ -4531,7 +4554,7 @@
     }
 
     // =========================================================================
-    // Tab 2: E: Drive Multi-Media Library Gallery
+    // Tab 2: Local Multi-Media Library Gallery
     // =========================================================================
     let summaryRevision = 0;
     async function loadLibrarySummary() {
@@ -4563,7 +4586,7 @@
 
         document.getElementById("libStatSize").textContent = `已占 ${formatBytes(data.total_bytes || 0)}`;
         document.getElementById("libStatFree").textContent = data.disk_free_bytes
-          ? `E盘剩余 ${formatBytes(data.disk_free_bytes)}`
+          ? `磁盘剩余 ${formatBytes(data.disk_free_bytes)}`
           : "磁盘空间未知";
 
         renderCategoryChips(data);
@@ -4687,9 +4710,9 @@
         } else {
           grid.innerHTML = `
             <div class="empty" style="grid-column:1/-1;">
-              <div>E 盘资源库还是空的。<br/>去「一键下载」粘贴帖子链接，或点击上方「扫描 E 盘入库」导入已有漫画/动漫/视频/小说；也可以免登录立即试玩：</div>
+              <div>本地资源库还是空的。<br/>去「一键下载」粘贴帖子链接，或点击上方「扫描目录入库」导入已有漫画/动漫/视频/小说；也可以免登录立即试玩：</div>
               <div class="empty-trial-actions">
-                <button type="button" class="btn primary sm" onclick="seedTrialLibrary()">✨ 1秒生成漫画/动漫/小说体验包</button>
+                <button type="button" class="btn primary sm" onclick="seedTrialLibrary()">✨ 生成漫画/动漫/小说体验包</button>
                 <button type="button" class="btn success sm" onclick="runLiveTrialDownload('full')">🚀 免登录实网试下</button>
               </div>
             </div>
@@ -4828,7 +4851,7 @@
     async function scanLibrary() {
       const btn = document.getElementById("scanBtn");
       btn.disabled = true;
-      showToast("正在扫描 E 盘漫画目录...");
+      showToast("正在扫描本地漫画目录...");
       try {
         const res = await api("/api/library/scan", { method: "POST", body: JSON.stringify({ prune_missing: false }) });
         if (res.ok) {
@@ -4900,7 +4923,7 @@
       const summary = document.getElementById("dupModalSummary");
       const box = document.getElementById("dupGroupsList");
       if (summary) summary.textContent = "正在扫描重复资源...";
-      if (box) box.innerHTML = `<div class="empty">⏳ 正在分析 E 盘资源库重复项...</div>`;
+      if (box) box.innerHTML = `<div class="empty">⏳ 正在分析本地资源库重复项...</div>`;
       try {
         const res = await api("/api/library/duplicates");
         if (!res.ok) {
@@ -4924,7 +4947,7 @@
       const groups = duplicatesState.groups || [];
       if (groups.length === 0) {
         if (summary) summary.textContent = "未发现重复资源";
-        if (box) box.innerHTML = `<div class="empty">🎉 恭喜！未在 E 盘资源库中发现重复项。</div>`;
+        if (box) box.innerHTML = `<div class="empty">🎉 恭喜！未在本地资源库中发现重复项。</div>`;
         return;
       }
 
@@ -5000,7 +5023,7 @@
       if (!comicId) return;
       const deleteFiles = Boolean(document.getElementById("dupDeleteFilesCheck").checked);
       const tip = deleteFiles
-        ? `确认删除《${title}》并永久清理其在 E 盘的本地文件？`
+        ? `确认删除《${title}》并永久清理对应的本地文件？`
         : `确认仅从资源库索引中移除《${title}》？（保留本地文件）`;
       if (!window.confirm(tip)) return;
       const res = await api(`/api/library/comics/${encodeURIComponent(comicId)}/delete`, {
@@ -5751,7 +5774,7 @@
         const img = stage.querySelector(".reader-paged img");
         if (img) {
           if (reader.zoom === 100) {
-            img.style.maxHeight = "100vh";
+            img.style.maxHeight = "100%";
             img.style.maxWidth = "100vw";
             img.style.width = "";
           } else {
@@ -5764,6 +5787,7 @@
     }
 
     function renderReaderStage() {
+      document.getElementById("readerOverlay").classList.toggle("paged", reader.mode !== "webtoon");
       if (reader.observer) {
         reader.observer.disconnect();
         reader.observer = null;
@@ -6069,7 +6093,7 @@
         if (paused) {
           liveText.textContent = `⏸ 剪贴板自动监听因达到下载上限已暂停${pauseReason ? "（" + pauseReason + "）" : ""}，清零计数即可恢复。`;
         } else {
-          liveText.textContent = `🟢 正在监听剪贴板（已自动捕获 ${capturedCount} 条）：在纸飞机复制任意帖子 / Telegraph 链接将自动下载至 E:\\TG_Comics`;
+          liveText.textContent = `🟢 正在监听剪贴板（已自动捕获 ${capturedCount} 条）：在纸飞机复制任意帖子 / Telegraph 链接将自动下载至资源库`;
         }
 
         if (recent.length > 0) {
@@ -7096,7 +7120,7 @@
           <div>还没有下载任务。<br/>在左侧粘贴帖子链接（漫画 / 动漫 / 视频 / 小说）并点击「一键下载」即可；还没登录 Telegram 也可直接试玩：</div>
           <div class="empty-trial-actions">
             <button type="button" class="btn primary sm" onclick="runLiveTrialDownload('full')">🚀 免登录实网试下漫画</button>
-            <button type="button" class="btn success sm" onclick="seedTrialLibrary()">✨ 1秒加载全能体验库</button>
+            <button type="button" class="btn success sm" onclick="seedTrialLibrary()">✨ 加载本地示例包</button>
           </div>
         </div>
       `;
@@ -7190,7 +7214,7 @@
       if (trialState.busy) return;
       trialState.busy = true;
       setTrialButtonsDisabled(true);
-      if (opts.fromModal) setTrialNotice("⏳ 正在 E 盘生成高清漫画、全彩条漫、可播放动漫 MP4（2集）与带封面 EPUB/TXT 小说...");
+      if (opts.fromModal) setTrialNotice("⏳ 正在本地生成高清漫画、全彩条漫、可播放动漫 MP4（2集）与带封面 EPUB/TXT 小说...");
       showToast("✨ 正在生成全能体验库（漫画/动漫/小说）...");
       try {
         const res = await api("/api/trial/seed", {
@@ -7218,7 +7242,7 @@
         showToast(
           created > 0
             ? `✨ 全能体验库已就绪：新增 ${created} 部（共 ${total} 个试用示例），点任意封面立即可读可看可播！`
-            : `✨ 体验库已存在 ${total} 个试用示例，已为你打开「E盘资源库」！`
+            : `✨ 体验库已存在 ${total} 个试用示例，已为你打开「本地资源库」！`
         );
       } catch {
         if (opts.fromModal) setTrialNotice("❌ 网络错误：生成体验库失败。");
@@ -7416,7 +7440,7 @@
         badge.textContent = "体检中...";
       }
       if (listEl) {
-        listEl.innerHTML = `<div class="empty" style="padding:18px 12px;">⏳ 正在检测代理延迟、tdl 内核、E 盘空间、加速组件与登录状态...</div>`;
+        listEl.innerHTML = `<div class="empty" style="padding:18px 12px;">⏳ 正在检测代理延迟、tdl 内核、本地空间、加速组件与登录状态...</div>`;
       }
       try {
         const res = await api("/api/trial/diagnostics", { method: "POST", body: "{}" });

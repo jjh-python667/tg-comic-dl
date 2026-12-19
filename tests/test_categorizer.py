@@ -241,7 +241,7 @@ class TestCategorizer(unittest.TestCase):
             self.assertEqual(names[-1], "未分类")
 
     def test_resolve_target_dir_all_four_modes(self) -> None:
-        root = Path(r"E:\TG_Comics")
+        root = Path("library").resolve()
 
         # 1. smart mode with series_name
         cls_serial = ClassificationResult(

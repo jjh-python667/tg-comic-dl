@@ -47,6 +47,13 @@ class AuditTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def test_missing_tdl_offers_setup_before_checking_any_session(self):
+        self.bin.unlink()
+        with mock.patch.object(tdl.shutil, "which", return_value=None):
+            self.assertEqual(tdl.tdl_login_state(self.root, ""), "missing")
+            with self.assertRaisesRegex(tdl.TdlError, "setup[.]ps1"):
+                tdl.find_tdl_binary(self.root)
+
     def test_auth_is_not_storage_size_and_errors_are_distinct(self):
         (self.storage / "another_namespace").write_bytes(bytes(65536))
         with mock.patch.object(tdl, "_run_tdl") as run:

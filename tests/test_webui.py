@@ -483,8 +483,9 @@ class TestWebUIServer(unittest.TestCase):
         # Both tabs, core branding, quota controls, and all 3 overlays exist
         self.assertIn("纸飞机评论区漫画一键下载器", html)
         self.assertIn("一键下载", html)
-        self.assertIn("E盘资源库", html)
-        self.assertIn("E盘漫画库", html)
+        self.assertIn("本地资源库", html)
+        self.assertIn("setup.ps1", html)
+        self.assertNotIn("E盘", html)
         self.assertIn("readerOverlay", html)
         self.assertIn("videoOverlay", html)
         self.assertIn("novelOverlay", html)
@@ -520,7 +521,7 @@ class TestWebUIServer(unittest.TestCase):
         self.assertIn("trialDiagList", html)
         self.assertIn("一键试用", html)
         self.assertIn("免登录实网试下漫画", html)
-        self.assertIn("1秒生成漫画/动漫/小说体验包", html)
+        self.assertIn("生成漫画/动漫/小说体验包", html)
         self.assertIn("一键清空全部试用", html)
         self.assertIn("环境一键体检诊断", html)
         # Strictly zero external CDN dependencies

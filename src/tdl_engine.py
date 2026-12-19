@@ -548,7 +548,7 @@ def classify_and_package_comic(
     quota_reason: str = "",
     image_checks: Optional[ImageChecks] = None,
 ) -> DownloadResult:
-    """Run categorizer, resolve E: library target folder, build ComicMetadata, and package."""
+    """Run categorizer, resolve library target folder, build ComicMetadata, and package."""
     pdf_as_novel = opts.media_mode == "novel"
     c_img, c_vid, c_nov, c_arc, c_bytes = _count_raw_media(raw_comments_dir, pdf_as_novel=pdf_as_novel)
     cov_img, cov_vid, cov_nov, cov_arc, cov_bytes = _count_raw_media(raw_cover_dir)
@@ -738,7 +738,7 @@ def find_tdl_binary(project_root: Path) -> Path:
     in_path = shutil.which("tdl") or shutil.which("tdl.exe")
     if in_path:
         return Path(in_path)
-    raise TdlError(f"未找到 tdl.exe，请确认 {local_bin} 存在。")
+    raise TdlError(r"未找到 tdl.exe。请在项目根目录运行 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1，或使用免登录示例库。")
 
 
 def get_tdl_data_dir() -> Path:
@@ -788,6 +788,10 @@ def _cached_session(proxy: str) -> Optional[str]:
 def tdl_login_state(project_root: Path, proxy: str) -> str:
     """Serve status polls without blocking HTTP or probing once per tab."""
     global _probe_pending
+    try:
+        find_tdl_binary(project_root)
+    except TdlError:
+        return "missing"
     state = _cached_session(proxy)
     if state:
         return state

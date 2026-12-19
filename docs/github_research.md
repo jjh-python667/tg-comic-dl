@@ -1,7 +1,6 @@
 # GitHub & Best-Practices Engineering Research Report (`tg-comic-dl`)
 
-> **Target project**: `<PROJECT_ROOT>` (Python 3.9 venv, Windows, proxy `http://127.0.0.1:7897`, target library `E:\TG_Comics`)
-> **Scope**: Actionable findings from top open-source Telegram downloaders, comic archivers, metadata standards, and self-hosted comic managers, paired with a direct audit of the current `src/` & `web/` codebase and prioritized P0/P1/P2 checklists for the **`engine`** and **`webui`** workers.
+> Historical design notes from before v1.0.0. The audit and checklist describe earlier code and proposed changes. For current defaults, installation and tests, see the [README](../README.md). New installations use the project-local downloads directory.
 
 ---
 
@@ -47,8 +46,7 @@ Direct inspection of `bin\tdl.exe` (v0.20.4), `.venv` (Python 3.9, `Pillow 11.3.
    - Currently `tdl chat export --reply` omits `--all`, so text-only comments with Telegraph links aren't even exported, and pasting a Telegraph URL directly is rejected by `extract_links_from_text()`.
 7. **In-memory-only job queue & no pre-download deduplication (`src/jobs.py`)**:
    - Restarting the server wipes all job history & failed jobs; no `retry` endpoint; no check against the local library DB before re-downloading an already-archived `(chat, post_id)`.
-8. **Output directory still defaults to `.\downloads` (`src/jobs.py:81`, `config.json:3`)**:
-   - Needs migration/defaulting to `E:\TG_Comics` and wiring to `src/categorizer.py` + `src/library.py` + enhanced `src/packager.py`.
+8. **Storage portability**. New checkouts now resolve the download directory against the project root and retain explicit library locations.
 
 ---
 
@@ -109,18 +107,18 @@ Many Chinese/Japanese Telegram comic channels post a 1-image cover in the channe
   - Download images with a thread pool (4 workers, retries + proxy + User-Agent, 0-byte check) named `00001_tgph.jpg`, `00002_tgph.jpg`, ... into `raw_comments/` and feed directly into the **exact same `categorizer` → `packager` → `library` pipeline**!
 
 ### 3.5 Three-Layer Deduplication Strategy
-1. **Job/Source Layer (SQLite archive — `gallery-dl` style)**: Before downloading a `(chat, post_id)`, check `library.find_by_source(chat, post_id)`. By default skip/warn with a link to the existing comic in `E:\TG_Comics`, while supporting an explicit `force_redownload=True` flag.
+1. **Job/Source Layer (SQLite archive — `gallery-dl` style)**: Before downloading a `(chat, post_id)`, check `library.find_by_source(chat, post_id)`. By default skip/warn with a link to the existing comic in `<LIBRARY_ROOT>`, while supporting an explicit `force_redownload=True` flag.
 2. **Download-Resume Layer**: Track completed valid `{msg_id}_*` files in `raw_comments_dir` during delta retries (and pass `--skip-same` to `tdl dl`).
 3. **Page Image Layer** *(owned by `packager`)*: SHA-256 hash dedup removes accidental duplicate pages (e.g., when cover image is reposted as comment page #1 or uploader double-sent an album).
 
 ---
 
-## 4. Best-Practice `E:\TG_Comics` Library Organization & `ComicInfo.xml` Schema
+## 4. Best-Practice `<LIBRARY_ROOT>` Library Organization & `ComicInfo.xml` Schema
 
 ### 4.1 Directory Layout (Komga / Kavita Compatible + Auto-Categorized)
-Aligned with `categorizer` + `library` (`E:\TG_Comics`):
+Aligned with `categorizer` + `library` (`<LIBRARY_ROOT>`):
 ```text
-E:\TG_Comics\
+<LIBRARY_ROOT>\
 ├── _library.db                 # SQLite WAL index (ignored by scanners)
 ├── _thumbs\                    # Crisp 360x500 JPEG cover thumbnails (<id>.jpg)
 ├── categories.json             # Optional user-editable category keyword rules
@@ -139,8 +137,8 @@ E:\TG_Comics\
 ```
 
 **Windows & Scanner Rules to Enforce**:
-- **Windows `MAX_PATH` guard**: Keep sanitized folder/series/file names ≤ 75–80 chars each so `E:\TG_Comics\连载漫画\<series>\<title>\000_cover.jpg` stays safely below 260 characters without needing Windows LongPaths registry edits.
-- **Komga/Kavita compatibility**: Never dump loose `.cbz` files directly at `E:\TG_Comics\` root; placing serialized chapters inside `连载漫画\<series_name>\` allows users to point Kavita or Komga directly at `E:\TG_Comics\连载漫画` and get automatic series grouping!
+- **Windows `MAX_PATH` guard**: Keep sanitized folder/series/file names ≤ 75–80 chars each so `<LIBRARY_ROOT>\连载漫画\<series>\<title>\000_cover.jpg` stays safely below 260 characters without needing Windows LongPaths registry edits.
+- **Komga/Kavita compatibility**: Never dump loose `.cbz` files directly at `<LIBRARY_ROOT>\` root; placing serialized chapters inside `连载漫画\<series_name>\` allows users to point Kavita or Komga directly at `<LIBRARY_ROOT>\连载漫画` and get automatic series grouping!
 - **Archive compression (`ZIP_STORED`)**: Always store already-compressed images (`.jpg`/`.png`/`.webp`) inside `.cbz` with `ZIP_STORED` (Method 0) for instant zero-CPU byte-range seeking in Komga, Kavita, Mihon, and our own Web Reader; compress only `ComicInfo.xml` with `ZIP_DEFLATED`.
 - **PDF generation**: Install `img2pdf` in `.venv` (`pip install img2pdf`) so `packager.py` takes the lossless, low-RAM fast path for 200–500 page comics instead of decoding 500 PIL Images into RAM at once.
 
@@ -172,17 +170,17 @@ Borrow the best patterns from **Komga**, **Kavita**, and **LANraragi** without b
 ### 5.1 Two-Tab Layout (Zero Clutter on Landing Screen)
 - **Tab 1 — `📥 一键下载` (Default landing screen)**:
   - Keep the exact minimal workflow: Paste links → optional format toggles (`图片文件夹` / `CBZ` / `PDF`) + compact category selector (`✨ 智能自动分类` default, or force a category) → big primary CTA button → Live Queue on the right.
-  - Keep proxy, threads/limit, `tdl`/`auto`/`Telethon` engine, `--takeout`, and E: drive root path tucked inside the collapsed `⚙️ 高级设置` drawer.
+  - Keep proxy, threads/limit, `tdl`/`auto`/`Telethon` engine, `--takeout`, and the library path tucked inside the collapsed `⚙️ 高级设置` drawer.
   - **Smart additions that don't add clutter**:
-    - **Duplicate badge/guard**: If pasted link `(chat, post_id)` already exists in `E:\TG_Comics`, show a subtle warning chip (`已在书库中：《标题》`) with an option to skip or force re-download.
+    - **Duplicate badge/guard**: If pasted link `(chat, post_id)` already exists in `<LIBRARY_ROOT>`, show a subtle warning chip (`已在书库中：《标题》`) with an option to skip or force re-download.
     - **Retry buttons on failed jobs**: Add **`重试`** (and on `PrivateDiscussionError`, **`用 Telethon 重试`**) right on the job card.
-    - **Live page counter**: Show `42 / 128 页` live during download, plus post-completion category chip (`已自动归类到：E:\TG_Comics\同人本`) with quick **`立即阅读`** button!
+    - **Live page counter**: Show `42 / 128 页` live during download, plus post-completion category chip (`已自动归类到：<LIBRARY_ROOT>\同人本`) with quick **`立即阅读`** button!
 
-### 5.2 Tab 2 — `📚 E盘漫画库` (Komga / LANraragi Inspired)
+### 5.2 Tab 2 — `📚 本地资源库` (Komga / LANraragi Inspired)
 - **Top Filter & Search Bar**:
   - Category pill bar with live counts (`全部 (128)`, `全彩条漫 (34)`, `同人本 (41)`, `连载漫画 (22)`, ..., `未分类 (3)`).
   - Instant search box (searches `title`, `series_name`, `author`, `tags` via `/api/library?category=...&q=...&sort=...`).
-  - Sort selector (`最新下载` / `标题 A-Z` / `页数最多` / `体积最大`) + toolbar buttons: **`🔄 扫描书库`**, **`✨ 整理未分类`**, and an **`E:\ 可用空间`** pill.
+  - Sort selector (`最新下载` / `标题 A-Z` / `页数最多` / `体积最大`) + toolbar buttons: **`🔄 扫描书库`**, **`✨ 整理未分类`**, and an **`磁盘剩余`** pill.
 - **Responsive Cover Card Grid**:
   - `3:4` aspect-ratio cover cards backed by lazy-loaded `/api/library/<id>/thumb` (`_thumbs/<id>.jpg`, browser-cached).
   - Clean visual badges on hover/corner: category tag, page count (`68P`), format chips (`CBZ` / `PDF`), and `"上次看到 P.14"` resume pill if reading progress exists in `localStorage`.
@@ -206,10 +204,9 @@ Borrow the best patterns from **Komga**, **Kavita**, and **LANraragi** without b
 
 ### A. Checklist for `engine` Worker (`src/tdl_engine.py`, `src/telethon_engine.py`, `src/parser.py`, `src/jobs.py`, optional `src/telegraph_engine.py`)
 
-#### **P0 — Must-Have Reliability, E: Drive Integration & Core Fixes**
-- [ ] **Default storage to `E:\TG_Comics` & integrate `categorizer` + `library` + `packager` metadata**:
-  - Update `ConfigStore._defaults()` in `src/jobs.py` so `output_dir` defaults to `E:\TG_Comics` (falling back to `project_root / "downloads"` only if `E:\` does not exist), plus add config keys: `classify_mode="smart"`, `skip_duplicates=True`, `use_takeout=False`, `delay_ms=150`.
-  - After fetching `CoverInfo` + comment count, invoke `categorizer.classify_comic(...)` & `resolve_target_dir(...)` so comics save directly into `E:\TG_Comics\<category>\...` (and `连载漫画\<series_name>\...`), build `ComicMetadata` (with `title`, `series`, `writer`, `genre`, `tags`, `summary`, `web`, `language_iso`, `manga`), pass it into `organize_and_package(...)`, and call `library.record_comic(...)` upon completion.
+#### **P0 — Must-Have Reliability, Library Integration & Core Fixes**
+- [x] **Portable default storage**. Use the project-local downloads directory and preserve explicit user settings.
+  - After fetching `CoverInfo` + comment count, invoke `categorizer.classify_comic(...)` & `resolve_target_dir(...)` so comics save directly into `<LIBRARY_ROOT>\<category>\...` (and `连载漫画\<series_name>\...`), build `ComicMetadata` (with `title`, `series`, `writer`, `genre`, `tags`, `summary`, `web`, `language_iso`, `manga`), pass it into `organize_and_package(...)`, and call `library.record_comic(...)` upon completion.
 - [ ] **Fix `tdl` concurrency flags (`-t` vs `-l` vs `--pool`)**:
   - Separate `threads` (default `1` for image batches, `2–4` for archive attachments) from `limit` (concurrent files, default `4`, max `8`), and pass `--pool 8` + `--reconnect-timeout 2m` + `--delay <delay_ms>ms` (when `>0` or page count `>80`).
 - [ ] **Add missing-page verification & 2-pass delta retry in `tdl_engine.py`**:
@@ -259,11 +256,11 @@ Borrow the best patterns from **Komga**, **Kavita**, and **LANraragi** without b
   - `POST /api/jobs/<id>/retry` — retries failed/cancelled job (accepts optional `{engine: "telethon"}` for 1-click private-discussion retry!).
   - `POST /api/jobs/check-duplicates` — lightweight pre-check for pasted links against `library.find_by_source(...)`.
 - [ ] **Keep Download Tab (`📥 一键下载`) dead simple while wiring new features**:
-  - Clean top tab switch: **`📥 一键下载`** | **`📚 E盘漫画库 (N)`**.
+  - Clean top tab switch: **`📥 一键下载`** | **`📚 本地资源库 (N)`**.
   - On Download tab: add compact category dropdown (`✨ 智能自动分类` + manual categories), duplicate warning pill if link is already in library, real-time `downloaded/total` progress display, category badge + **`立即阅读`** button on finished jobs, and **`重试` / `用 Telethon 重试`** on failed jobs.
-  - In collapsed `⚙️ 高级设置`: separate `并发文件数 (-l)` cleanly, expose `engine` options (`自动模式：优先 tdl，私密讨论组自动切 Telethon` / `仅 tdl` / `仅 Telethon`), `classify_mode` (`智能分类` / `按频道` / `按作者` / `按月份`), and `E:\TG_Comics` library path.
-- [ ] **Build `📚 E盘漫画库` Cover Grid View**:
-  - Category filter pills with counts & sizes, instant search input (debounced 200ms), sort selector, `扫描书库` & `一键整理未分类` buttons, and `E:\ 剩余空间` indicator.
+  - In collapsed `⚙️ 高级设置`: separate `并发文件数 (-l)` cleanly, expose `engine` options (`自动模式：优先 tdl，私密讨论组自动切 Telethon` / `仅 tdl` / `仅 Telethon`), `classify_mode` (`智能分类` / `按频道` / `按作者` / `按月份`), and `<LIBRARY_ROOT>` library path.
+- [ ] **Build `📚 本地资源库` Cover Grid View**:
+  - Category filter pills with counts & sizes, instant search input (debounced 200ms), sort selector, `扫描书库` & `一键整理未分类` buttons, and `磁盘剩余` indicator.
   - Responsive 3:4 cover cards (`loading="lazy"`) with page count badge, category pill, CBZ/PDF/Folder badges, and quick actions: **阅读** / **改分类** / **导出 CBZ/PDF** / **打开文件夹** / **删除确认**.
 
 #### **P1 — Built-in Web Comic Reader & Polish**

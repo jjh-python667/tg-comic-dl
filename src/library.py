@@ -688,7 +688,7 @@ def _normalize_title_for_dedup(title: str) -> str:
 
 
 class ComicLibrary:
-    """Thread-safe SQLite-backed local comic library manager (default root: `E:\\TG_Comics`)."""
+    """Thread-safe SQLite-backed local comic library manager (defaults to downloads)."""
 
     def __init__(
         self,

@@ -72,7 +72,7 @@ CLASSIFICATION_MODE_LABELS: Dict[str, str] = {
 }
 
 _CONFIG_DEFAULTS: Dict[str, Any] = {
-    "output_dir": str(DEFAULT_LIBRARY_ROOT),
+    "output_dir": str(PROJECT_ROOT / DEFAULT_LIBRARY_ROOT),
     "classification_mode": "smart",
     "proxy": "",
     "include_cover": True,
@@ -2616,7 +2616,7 @@ def main() -> None:
     lan_url = f"http://{lan_ip}:{server.server_port}"
 
     print("=" * 64)
-    print("  纸飞机评论区漫画一键下载器 & E盘漫画库 已启动")
+    print("  纸飞机评论区漫画一键下载器 & 本地资源库 已启动")
     print(f"  本机访问: {local_url}")
     if bind_host in ("0.0.0.0", "::"):
         print(f"  手机局域网访问: {lan_url}  (同一 Wi-Fi 下扫码或输入即可看漫/下载)")

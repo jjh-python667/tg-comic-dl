@@ -6,7 +6,9 @@ cd /d "%~dp0"
 title 首次登录 Telegram (扫码)
 
 if not exist "bin\tdl.exe" (
-    echo [错误] 未找到 bin\tdl.exe，请确认文件完整。
+    echo [错误] 未找到 bin\tdl.exe，也可以先在主界面免登录试用。
+    echo 请在项目根目录运行以下命令，初始化完成后再启动：
+    echo powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
     pause
     exit /b 1
 )

@@ -16,7 +16,6 @@ from PIL import Image
 
 from src import jobs as jobs_mod
 from src import tdl_engine, telegraph, telethon_engine
-from src.categorizer import DEFAULT_LIBRARY_ROOT
 from src.jobs import ConfigStore, JobManager, QuotaExceededError, QuotaGuard
 from src.library import ComicLibrary
 from src.packager import parse_comic_info_xml
@@ -61,12 +60,21 @@ def _make_fake_project(tmp_root: Path) -> Path:
 
 
 class TestConfigStoreAndMigration(unittest.TestCase):
-    def test_defaults_and_legacy_downloads_auto_migration(self) -> None:
+    def test_clean_install_and_explicit_location(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(jobs_mod, "detect_windows_proxy", return_value=""):
+            project = Path(tmp).resolve()
+            store = ConfigStore(project)
+            self.assertEqual(store.get()["output_dir"], str(project / "downloads"))
+            custom = project / "other" / "tg-comic-dl" / "downloads"
+            store.update({"output_dir": str(custom)})
+            self.assertEqual(ConfigStore(project).get()["output_dir"], str(custom))
+
+    def test_legacy_options_and_portable_downloads_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             proj = _make_fake_project(root)
 
-            # 1) Legacy v1 config.json pointing to <proj>/downloads auto-migrates to E:\TG_Comics
+            # 1) Keep the selected library when upgrading v1 engine options.
             legacy_cfg = {
                 "proxy": "http://127.0.0.1:7897",
                 "output_dir": str(proj / "downloads"),
@@ -89,7 +97,7 @@ class TestConfigStoreAndMigration(unittest.TestCase):
                 store = ConfigStore(proj)
                 cfg = store.get()
 
-            expected_default = str(DEFAULT_LIBRARY_ROOT) if Path(DEFAULT_LIBRARY_ROOT.drive + "\\").exists() else str((proj / "downloads").resolve())
+            expected_default = str((proj / "downloads").resolve())
             self.assertEqual(cfg["output_dir"], expected_default)
             self.assertEqual(cfg["classification_mode"], "smart")
             self.assertEqual(cfg["threads"], 1)

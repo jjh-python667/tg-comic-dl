@@ -16,7 +16,7 @@ from .parser import sanitize_filename
 
 DEFAULT_SHORTCUT_NAME = "纸飞机资源一键下载器"
 DEFAULT_SHORTCUT_DESCRIPTION = (
-    r"纸飞机评论区漫画 / 动漫 / 视频 / 小说一键下载器（自动归类至 E:\TG_Comics）"
+    r"纸飞机评论区漫画 / 动漫 / 视频 / 小说一键下载器（自动归类至本地资源库）"
 )
 DEFAULT_TARGET_BAT = "启动漫画下载器.bat"
 DEFAULT_ICON_REL_PATH = Path("assets") / "app.ico"
