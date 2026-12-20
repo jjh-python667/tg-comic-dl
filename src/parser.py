@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import urllib.parse
@@ -63,7 +64,9 @@ TELEGRAPH_URL_RE = re.compile(
 )
 
 _COMBINED_URL_RE = re.compile(
-    r"(?:tg://saved/[^\s<>\"'\]\)）】，。；：！？]+|(?:https?://)?(?:(?:t\.me|telegram\.me|telegram\.dog)|(?:www\.)?(?:telegra\.ph|graph\.org|teletype\.in))/[^\s<>\"'\]\)）】，。；：！？]+)",
+    r"(?<![A-Za-z0-9_.-])(?:tg://(?:saved/|(?:resolve|privatepost)\?)|"
+    r"(?:https?://)?(?:(?:t\.me|telegram\.me|telegram\.dog)|(?:www\.)?(?:telegra\.ph|graph\.org|teletype\.in))/)"
+    r"[^\s<>\"'\]\)）】，。；：！？]+",
     re.IGNORECASE,
 )
 
@@ -81,6 +84,7 @@ class ParsedLink:
     is_private: bool = False
     comment_id: Optional[int] = None
     topic_id: Optional[int] = None
+    is_single: bool = False
     is_telegraph: bool = False
     telegraph_url: str = ""
     telegraph_host: str = ""
@@ -88,7 +92,17 @@ class ParsedLink:
     is_saved_direct: bool = False
 
     @property
-    def dedup_key(self) -> Tuple[str, int]:
+    def post_key(self) -> Tuple[str, int]:
+        return (self.chat.lower(), self.post_id)
+
+    @property
+    def dedup_key(self) -> Tuple[Any, ...]:
+        if self.comment_id:
+            return (self.chat.lower(), self.post_id, int(self.comment_id))
+        if self.is_single:
+            return (self.chat.lower(), self.post_id, "single")
+        if self.topic_id:
+            return (self.chat.lower(), self.post_id, "thread", int(self.topic_id))
         return (self.chat.lower(), self.post_id)
 
     @property
@@ -98,8 +112,33 @@ class ParsedLink:
         if self.is_telegraph and self.telegraph_url:
             return self.telegraph_url
         if self.is_private:
-            return f"https://t.me/c/{self.chat}/{self.post_id}"
-        return f"https://t.me/{self.chat}/{self.post_id}"
+            base = f"https://t.me/c/{self.chat}/{self.post_id}"
+        else:
+            base = f"https://t.me/{self.chat}/{self.post_id}"
+        params: List[str] = []
+        if self.topic_id:
+            params.append(f"thread={int(self.topic_id)}")
+        if self.comment_id:
+            params.append(f"comment={int(self.comment_id)}")
+        if self.is_single:
+            params.append("single")
+        if params:
+            return f"{base}?{'&'.join(params)}"
+        return base
+
+
+def build_comment_jump_url(
+    chat: str,
+    post_id: int,
+    comment_id: int,
+    *,
+    is_private: bool = False,
+) -> str:
+    """Build a Telegram comment-jump URL (`https://t.me/.../<post_id>?comment=<comment_id>`)."""
+    clean_chat = (chat or "").strip().lstrip("@")
+    if is_private or clean_chat.isdigit():
+        return f"https://t.me/c/{clean_chat}/{int(post_id)}?comment={int(comment_id)}"
+    return f"https://t.me/{clean_chat}/{int(post_id)}?comment={int(comment_id)}"
 
 
 @dataclass
@@ -406,11 +445,55 @@ def extract_telegraph_urls_from_messages(messages: Sequence[Dict[str, Any]]) -> 
     return found
 
 
+def _parse_deep_post(text: str) -> Optional[ParsedLink]:
+    """Accept message links only. Ignore bot actions, invites and unrelated parameters."""
+    parsed = urllib.parse.urlsplit(text.rstrip(_TRAILING_URL_PUNCT))
+    private = parsed.netloc.lower() == "privatepost"
+    if parsed.path or parsed.netloc.lower() not in ("privatepost", "resolve"):
+        return None
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)
+
+    def single(key: str) -> str:
+        values = query.get(key, [])
+        return values[0] if len(values) == 1 else ""
+
+    chat = single("channel" if private else "domain")
+    post = single("post")
+    if not re.fullmatch(r"[1-9][0-9]{0,17}" if private else r"[a-zA-Z][a-zA-Z0-9_]{0,31}", chat):
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", post):
+        return None
+    for key in ("thread", "comment"):
+        if key in query and not re.fullmatch(r"[1-9][0-9]{0,9}", single(key)):
+            return None
+    is_single = False
+    if "single" in query:
+        sv = single("single").strip().lower()
+        if sv not in ("", "1", "true", "yes"):
+            return None
+        is_single = True
+    return ParsedLink(
+        raw_url=text,
+        chat=chat,
+        post_id=int(post),
+        is_private=private,
+        topic_id=int(single("thread") or 0) or None,
+        comment_id=int(single("comment") or 0) or None,
+        is_single=is_single,
+    )
+
+
 def parse_telegram_link(raw: str) -> Optional[ParsedLink]:
     """Parse a Telegram channel/post/comment URL into (chat, post_id)."""
     text = (raw or "").strip()
     if not text:
         return None
+
+    if text.lower().startswith(("tg://resolve?", "tg://privatepost?")):
+        try:
+            return _parse_deep_post(text)
+        except ValueError:
+            return None
 
     # Allow shorthand: "@channel 1234" or "channel 1234"
     short_m = re.fullmatch(r"@?([A-Za-z0-9_]{3,}|\d{5,})\s+(\d+)", text)
@@ -437,7 +520,7 @@ def parse_telegram_link(raw: str) -> Optional[ParsedLink]:
 
     parsed = urllib.parse.urlparse(url_str)
     segments = [seg for seg in parsed.path.split("/") if seg]
-    qs = urllib.parse.parse_qs(parsed.query)
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
     comment_id: Optional[int] = None
     if "comment" in qs and qs["comment"] and qs["comment"][0].isdigit():
@@ -446,6 +529,12 @@ def parse_telegram_link(raw: str) -> Optional[ParsedLink]:
     topic_id: Optional[int] = None
     if "thread" in qs and qs["thread"] and qs["thread"][0].isdigit():
         topic_id = int(qs["thread"][0])
+
+    is_single = False
+    if "single" in qs:
+        sv = (qs["single"][0] if qs["single"] else "").strip().lower()
+        if sv in ("", "1", "true", "yes"):
+            is_single = True
 
     if len(segments) < 2:
         return None
@@ -466,6 +555,7 @@ def parse_telegram_link(raw: str) -> Optional[ParsedLink]:
                 is_private=True,
                 comment_id=comment_id,
                 topic_id=topic_id,
+                is_single=is_single,
             )
         if len(segments) == 4 and segments[1].isdigit() and segments[2].isdigit() and segments[3].isdigit():
             return ParsedLink(
@@ -475,6 +565,7 @@ def parse_telegram_link(raw: str) -> Optional[ParsedLink]:
                 is_private=True,
                 comment_id=comment_id,
                 topic_id=int(segments[2]),
+                is_single=is_single,
             )
         return None
 
@@ -487,6 +578,7 @@ def parse_telegram_link(raw: str) -> Optional[ParsedLink]:
             is_private=False,
             comment_id=comment_id,
             topic_id=topic_id,
+            is_single=is_single,
         )
     if len(segments) == 3 and segments[1].isdigit() and segments[2].isdigit():
         return ParsedLink(
@@ -496,6 +588,7 @@ def parse_telegram_link(raw: str) -> Optional[ParsedLink]:
             is_private=False,
             comment_id=comment_id,
             topic_id=int(segments[1]),
+            is_single=is_single,
         )
 
     return None
@@ -565,6 +658,10 @@ def _parse_single_range_or_link(raw: str, *, max_expand: int = MAX_RANGE_EXPAND)
                 is_private=is_priv,
             )
 
+    if text.lower().startswith(("tg://resolve?", "tg://privatepost?")):
+        direct = parse_telegram_link(text)
+        return [direct] if direct else []
+
     m = TG_URL_RE.search(text)
     if m:
         url_str = m.group(0).rstrip(_TRAILING_URL_PUNCT)
@@ -629,24 +726,71 @@ def _parse_single_range_or_link(raw: str, *, max_expand: int = MAX_RANGE_EXPAND)
     return [single] if single is not None else []
 
 
-def parse_range_links(raw: str, *, max_expand: int = MAX_RANGE_EXPAND) -> List[ParsedLink]:
-    """Parse and expand Telegram range links (e.g. `t.me/chan/100-120`) and single links, deduplicated by `dedup_key`."""
-    results: List[ParsedLink] = []
-    seen = set()
+@dataclass
+class LinkBatch:
+    links: List[ParsedLink] = field(default_factory=list)
+    lines: List[int] = field(default_factory=list)
+    repeats: int = 0
+    invalid: int = 0
+    clipped: int = 0
+    warnings: List[str] = field(default_factory=list)
 
-    for line in (raw or "").splitlines():
+    def warn(self, line: int, reason: str) -> None:
+        if len(self.warnings) < 10:
+            self.warnings.append(f"第 {line} 行 · {reason}")
+
+
+def inspect_links(raw: str, *, max_expand: int = MAX_RANGE_EXPAND,
+                  batch_limit: Optional[int] = None) -> LinkBatch:
+    """One parsing path for the preview, web queue, clipboard and CLI."""
+    result = LinkBatch()
+    seen = set()
+    cap = max(1, int(max_expand or MAX_RANGE_EXPAND))
+    examined = 0
+    for number, line in enumerate((raw or "").splitlines(), 1):
         line = line.strip()
         if not line:
             continue
         matches = _COMBINED_URL_RE.findall(line)
-        items = matches if matches else [line]
+        # Do not pass an unrecognized host back through a substring URL search.
+        items = matches or ([line] if "/" not in line else [""])
         for item in items:
-            for link in _parse_single_range_or_link(item, max_expand=max_expand):
-                if link.dedup_key not in seen:
-                    seen.add(link.dedup_key)
-                    results.append(link)
+            try:
+                expanded = _parse_single_range_or_link(item, max_expand=cap + 1)
+            except (ValueError, OverflowError):
+                expanded = []
+            examined += max(1, len(expanded))
+            if batch_limit and examined > batch_limit * 10:
+                raise ValueError("输入过长或重复范围过多，请拆成多批。")
+            if len(expanded) > cap:
+                result.clipped += 1
+                result.warn(number, f"范围过长，只取从小到大的前 {cap} 条")
+            if not expanded:
+                result.invalid += 1
+                result.warn(number, "未识别帖子，请检查频道名和消息编号")
+                continue
+            for link in expanded[:cap]:
+                if not link.is_telegraph and (
+                    not 0 < link.post_id <= 2147483647 or
+                    not re.fullmatch(r"[A-Za-z0-9_]{1,32}", link.chat)
+                ):
+                    result.invalid += 1
+                    result.warn(number, "无效频道名或消息编号")
+                    break
+                if link.dedup_key in seen:
+                    result.repeats += 1
+                    continue
+                if batch_limit and len(result.links) >= batch_limit:
+                    raise ValueError(f"单批最多 {batch_limit} 条不同链接，请拆分后再试。")
+                seen.add(link.dedup_key)
+                result.links.append(link)
+                result.lines.append(number)
+    return result
 
-    return results
+
+def parse_range_links(raw: str, *, max_expand: int = MAX_RANGE_EXPAND) -> List[ParsedLink]:
+    """Expand ranges and deduplicate posts in input order."""
+    return inspect_links(raw, max_expand=max_expand).links
 
 
 def parse_any_link(raw: str) -> Optional[ParsedLink]:
@@ -663,6 +807,218 @@ def parse_any_link(raw: str) -> Optional[ParsedLink]:
 def extract_links_from_text(text: str) -> List[ParsedLink]:
     """Extract, expand ranges, and deduplicate all Telegram post and Telegraph comic links from multi-line text."""
     return parse_range_links(text)
+
+
+def parse_url_shortcut_content(text: str) -> Dict[str, Any]:
+    """Safely parse a Windows `.url` InternetShortcut file, returning ONLY allowed Telegram/article URLs."""
+    urls: List[str] = []
+    rejected: List[str] = []
+    seen = set()
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith((";", "#", "[")):
+            continue
+        if stripped.lower().startswith("url="):
+            candidate = stripped[4:].strip()
+            parsed = parse_any_link(candidate)
+            if parsed is not None:
+                if parsed.dedup_key not in seen:
+                    seen.add(parsed.dedup_key)
+                    urls.append(parsed.canonical_url)
+            elif candidate:
+                rejected.append(candidate[:160])
+    return {
+        "urls": urls,
+        "rejected": rejected,
+        "ok": len(urls) > 0,
+        "summary": (
+            f"从快捷方式提取了 {len(urls)} 条允许的链接"
+            if urls
+            else ("快捷方式中的链接不受支持或已被安全拦截" if rejected else "未在 .url 文件中发现 URL= 条目")
+        ),
+    }
+
+
+def extract_links_from_html_offline(html_text: str) -> Dict[str, Any]:
+    """Strictly offline bookmark/HTML fragment link extractor (ignores scripts/styles, zero network)."""
+    from html.parser import HTMLParser
+
+    class _SafeLinkParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.skip_depth = 0
+            self.in_anchor = False
+            self.current_href = ""
+            self.current_text: List[str] = []
+            self.raw_anchors: List[Tuple[str, str]] = []
+            self.plain_chunks: List[str] = []
+
+        def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+            t = tag.lower()
+            if t in ("script", "style", "noscript", "iframe", "object", "embed"):
+                self.skip_depth += 1
+                return
+            if self.skip_depth > 0:
+                return
+            if t == "a":
+                href = ""
+                for k, v in attrs:
+                    if k.lower() == "href" and v:
+                        href = v.strip()
+                        break
+                if href:
+                    self.in_anchor = True
+                    self.current_href = href
+                    self.current_text = []
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t in ("script", "style", "noscript", "iframe", "object", "embed"):
+                self.skip_depth = max(0, self.skip_depth - 1)
+                return
+            if t == "a" and self.in_anchor:
+                self.raw_anchors.append((self.current_href, "".join(self.current_text).strip()))
+                self.in_anchor = False
+                self.current_href = ""
+                self.current_text = []
+
+        def handle_data(self, data: str) -> None:
+            if self.skip_depth > 0:
+                return
+            if self.in_anchor:
+                self.current_text.append(data)
+            else:
+                self.plain_chunks.append(data)
+
+    parser = _SafeLinkParser()
+    try:
+        parser.feed(html_text or "")
+        parser.close()
+    except Exception:
+        pass
+
+    items: List[Dict[str, Any]] = []
+    rejected_count = 0
+    seen = set()
+    for href, label in parser.raw_anchors:
+        low = href.lower()
+        if low.startswith(("javascript:", "data:", "vbscript:", "file:")):
+            rejected_count += 1
+            continue
+        parsed = parse_any_link(href)
+        if parsed is None:
+            rejected_count += 1
+            continue
+        if parsed.dedup_key in seen:
+            continue
+        seen.add(parsed.dedup_key)
+        items.append({"url": parsed.canonical_url, "title": label[:160] or parsed.canonical_url, "source": "html_anchor"})
+
+    # Also scan visible text outside scripts/styles for plain-text Telegram/article URLs
+    visible_text = "\n".join(parser.plain_chunks)
+    for ln in extract_links_from_text(visible_text):
+        if ln.dedup_key in seen:
+            continue
+        seen.add(ln.dedup_key)
+        items.append({"url": ln.canonical_url, "title": ln.canonical_url, "source": "html_text"})
+
+    return {
+        "items": items,
+        "urls": [x["url"] for x in items],
+        "rejected_count": rejected_count,
+        "summary": f"离线解析书签/网页：提取 {len(items)} 条允许链接（已忽略 {rejected_count} 条非目标或潜在危险链接）",
+    }
+
+
+def decode_qr_image_offline(image_bytes: bytes) -> Dict[str, Any]:
+    """Attempt strictly offline QR decoding using optional local libraries (cv2 / pyzbar), filtering to allowed URLs."""
+    if not image_bytes:
+        return {"ok": False, "missing_decoder": False, "urls": [], "error": "图片内容为空。"}
+    decoded_texts: List[str] = []
+    decoder_used = ""
+    has_any_decoder = False
+
+    # 1. Try pyzbar + Pillow if installed
+    try:
+        from PIL import Image as _PilImage
+        import io as _io
+        from pyzbar.pyzbar import decode as _zbar_decode  # type: ignore
+
+        has_any_decoder = True
+        with _PilImage.open(_io.BytesIO(image_bytes)) as img:
+            for obj in _zbar_decode(img):
+                raw_b = getattr(obj, "data", b"")
+                if raw_b:
+                    decoded_texts.append(raw_b.decode("utf-8", errors="replace").strip())
+        decoder_used = "pyzbar"
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # 2. Fallback to OpenCV QRCodeDetector if installed
+    if not decoded_texts:
+        try:
+            import cv2  # type: ignore
+            import numpy as _np  # type: ignore
+
+            has_any_decoder = True
+            arr = _np.frombuffer(image_bytes, dtype=_np.uint8)
+            mat = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if mat is not None:
+                det = cv2.QRCodeDetector()
+                ok_multi, multi_info, _, _ = det.detectAndDecodeMulti(mat)
+                if ok_multi and multi_info:
+                    decoded_texts.extend([str(x).strip() for x in multi_info if str(x).strip()])
+                else:
+                    single_txt, _, _ = det.detectAndDecode(mat)
+                    if single_txt and single_txt.strip():
+                        decoded_texts.append(single_txt.strip())
+            decoder_used = "opencv"
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+    if not has_any_decoder:
+        return {
+            "ok": False,
+            "missing_decoder": True,
+            "urls": [],
+            "raw_texts": [],
+            "error": "当前环境未安装离线二维码解码组件（pyzbar 或 opencv-python），请直接粘贴 Telegram / Telegraph 链接。",
+        }
+
+    allowed_urls: List[str] = []
+    blocked_texts: List[str] = []
+    seen = set()
+    for txt in decoded_texts:
+        found = extract_links_from_text(txt)
+        if not found:
+            blocked_texts.append(txt[:160])
+            continue
+        for ln in found:
+            if ln.dedup_key not in seen:
+                seen.add(ln.dedup_key)
+                allowed_urls.append(ln.canonical_url)
+
+    return {
+        "ok": len(allowed_urls) > 0,
+        "missing_decoder": False,
+        "decoder": decoder_used,
+        "urls": allowed_urls,
+        "blocked_texts": blocked_texts,
+        "summary": (
+            f"离线识别二维码（{decoder_used}）：提取 {len(allowed_urls)} 条允许的链接"
+            + (f"（已拦截 {len(blocked_texts)} 条非目标地址，拒绝自动打开）" if blocked_texts else "")
+            if allowed_urls
+            else (
+                f"二维码内容非受支持的 Telegram/文章链接（已安全拦截 {len(blocked_texts)} 条，拒绝自动打开）"
+                if blocked_texts
+                else "未在图片中识别到清晰的二维码"
+            )
+        ),
+    }
 
 
 def sanitize_filename(name: str, fallback: str = "comic", max_len: int = 80) -> str:
@@ -1100,6 +1456,236 @@ def exported_media_key(msg: Dict[str, Any]) -> Optional[Tuple[str, str]]:
         if identity and str(identity) != "0":
             return kind, str(identity)
     return None
+
+
+_STRIPPED_JPEG_HEADER = (
+    b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    b"\xff\xdb\x00C\x00(\x1c\x1e#\x1e\x19(#!#-+(0<dA<77<{X]Id\x91\x80\x99\x96\x8f"
+    b"\x80\x8c\x8a\xa0\xb4\xe6\xc3\xa0\xaa\xda\xad\x8a\x8c\xc8\xff\xcb\xda\xee\xf5"
+    b"\xff\xff\xff\x9b\xc1\xff\xff\xff\xfa\xff\xe6\xfd\xff\xf8\xff\xdb\x00C\x01"
+    b"+--<5<vAAv\xf8\xa5\x8c\xa5" + (b"\xf8" * 50) +
+    b"\xff\xc0\x00\x11\x08\x00\x00\x00\x00\x03\x01\"\x00\x02\x11\x01\x03\x11\x01"
+    b"\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00"
+    b"\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\xff\xc4\x00\xb5\x10\x00"
+    b"\x02\x01\x03\x03\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01}\x01\x02\x03\x00\x04"
+    b"\x11\x05\x12!1A\x06\x13Qa\x07\"q\x142\x81\x91\xa1\x08#B\xb1\xc1\x15R\xd1\xf0"
+    b"$3br\x82\t\n\x16\x17\x18\x19\x1a%&'()*456789:CDEFGHIJSTUVWXYZcdefghijstuvwxyz"
+    b"\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3"
+    b"\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4"
+    b"\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4"
+    b"\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff\xc4\x00"
+    b"\x1f\x01\x00\x03\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00"
+    b"\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\xff\xc4\x00\xb5\x11\x00\x02\x01\x02"
+    b"\x04\x04\x03\x04\x07\x05\x04\x04\x00\x01\x02w\x00\x01\x02\x03\x11\x04\x05!1"
+    b"\x06\x12AQ\x07aq\x13\"2\x81\x08\x14B\x91\xa1\xb1\xc1\t#3R\xf0\x15br\xd1\n\x16"
+    b"$4\xe1%\xf1\x17\x18\x19\x1a&'()*56789:CDEFGHIJSTUVWXYZcdefghijstuvwxyz\x82\x83"
+    b"\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4"
+    b"\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5"
+    b"\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe2\xe3\xe4\xe5\xe6"
+    b"\xe7\xe8\xe9\xea\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff\xda\x00\x0c\x03\x01"
+    b"\x00\x02\x11\x03\x11\x00?\x00"
+)
+
+
+def expand_stripped_thumb(stripped: bytes) -> Optional[bytes]:
+    """Expand Telegram PhotoStrippedSize bytes into a valid JPEG without extra network calls."""
+    if not stripped or len(stripped) < 3:
+        return None
+    if stripped.startswith(b"\xff\xd8"):
+        return stripped
+    if stripped[0] != 1:
+        return None
+    header = bytearray(_STRIPPED_JPEG_HEADER)
+    header[164] = stripped[1]
+    header[166] = stripped[2]
+    return bytes(header) + stripped[3:] + b"\xff\xd9"
+
+
+def _decode_raw_bytes(val: Any) -> Optional[bytes]:
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            return base64.b64decode(val.strip())
+        except Exception:
+            return None
+    if isinstance(val, list) and val and all(isinstance(x, int) and 0 <= x <= 255 for x in val[:16]):
+        try:
+            return bytes(val)
+        except Exception:
+            return None
+    return None
+
+
+def extract_stripped_thumb_bytes(msg: Dict[str, Any]) -> Optional[bytes]:
+    """Extract and expand an embedded Telegram stripped JPEG thumbnail from raw JSON."""
+    raw = msg.get("raw")
+    if not isinstance(raw, dict):
+        return None
+    media = _get_ci(raw, "Media", "media")
+    if not isinstance(media, dict):
+        return None
+
+    size_lists: List[Any] = []
+    photo = _get_ci(media, "Photo", "photo")
+    if isinstance(photo, dict):
+        sizes = _get_ci(photo, "Sizes", "sizes")
+        if isinstance(sizes, list):
+            size_lists.append(sizes)
+    doc = _get_ci(media, "Document", "document")
+    if isinstance(doc, dict):
+        thumbs = _get_ci(doc, "Thumbs", "thumbs")
+        if isinstance(thumbs, list):
+            size_lists.append(thumbs)
+
+    for items in size_lists:
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            raw_bytes = _get_ci(entry, "Bytes", "bytes")
+            if raw_bytes is None:
+                continue
+            decoded = _decode_raw_bytes(raw_bytes)
+            if not decoded:
+                continue
+            expanded = expand_stripped_thumb(decoded)
+            if expanded:
+                return expanded
+    return None
+
+
+def extract_stripped_thumb_data_url(msg: Dict[str, Any]) -> str:
+    """Return a `data:image/jpeg;base64,...` URL for an embedded stripped thumb, or empty string."""
+    jpg = extract_stripped_thumb_bytes(msg)
+    if not jpg:
+        return ""
+    return "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii")
+
+
+def extract_message_size_bytes(msg: Dict[str, Any]) -> Tuple[int, bool]:
+    """Return `(size_bytes, is_known)` from Document.Size or largest Photo.Sizes entry."""
+    if not isinstance(msg, dict):
+        return 0, False
+    direct_sz = msg.get("size")
+    if isinstance(direct_sz, (int, float)) and direct_sz > 0:
+        return int(direct_sz), True
+    raw = msg.get("raw")
+    if not isinstance(raw, dict):
+        return 0, False
+    media = _get_ci(raw, "Media", "media")
+    if not isinstance(media, dict):
+        return 0, False
+
+    doc = _get_ci(media, "Document", "document")
+    if isinstance(doc, dict):
+        val = _get_ci(doc, "Size", "size", default=0)
+        try:
+            sz = int(val or 0)
+            if sz > 0:
+                return sz, True
+        except (TypeError, ValueError):
+            pass
+
+    photo = _get_ci(media, "Photo", "photo")
+    if isinstance(photo, dict):
+        sizes = _get_ci(photo, "Sizes", "sizes", default=[]) or []
+        best = 0
+        if isinstance(sizes, list):
+            for entry in sizes:
+                if not isinstance(entry, dict):
+                    continue
+                # PhotoSizeProgressive has `Sizes: [int, ...]` (last is full JPEG size)
+                prog = _get_ci(entry, "Sizes", "sizes")
+                if isinstance(prog, list) and prog:
+                    try:
+                        cand = max(int(x or 0) for x in prog)
+                        if cand > best:
+                            best = cand
+                    except (TypeError, ValueError):
+                        pass
+                sz_val = _get_ci(entry, "Size", "size", default=0)
+                try:
+                    cand = int(sz_val or 0)
+                    if cand > best:
+                        best = cand
+                except (TypeError, ValueError):
+                    pass
+        if best > 0:
+            return best, True
+    return 0, False
+
+
+def extract_media_dimensions(msg: Dict[str, Any]) -> Tuple[int, int, int]:
+    """Return `(width, height, duration_sec)` from raw Photo.Sizes or Document.Attributes."""
+    if not isinstance(msg, dict):
+        return 0, 0, 0
+    raw = msg.get("raw")
+    if not isinstance(raw, dict):
+        return 0, 0, 0
+    media = _get_ci(raw, "Media", "media")
+    if not isinstance(media, dict):
+        return 0, 0, 0
+
+    best_w = 0
+    best_h = 0
+    duration = 0
+
+    photo = _get_ci(media, "Photo", "photo")
+    if isinstance(photo, dict):
+        sizes = _get_ci(photo, "Sizes", "sizes", default=[]) or []
+        if isinstance(sizes, list):
+            for entry in sizes:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    w = int(_get_ci(entry, "W", "w", default=0) or 0)
+                    h = int(_get_ci(entry, "H", "h", default=0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if (w * h) > (best_w * best_h):
+                    best_w, best_h = w, h
+
+    doc = _get_ci(media, "Document", "document")
+    if isinstance(doc, dict):
+        attrs = _get_ci(doc, "Attributes", "attributes", default=[]) or []
+        if isinstance(attrs, list):
+            for attr in attrs:
+                if not isinstance(attr, dict):
+                    continue
+                try:
+                    w = int(_get_ci(attr, "W", "w", default=0) or 0)
+                    h = int(_get_ci(attr, "H", "h", default=0) or 0)
+                    if (w * h) > (best_w * best_h):
+                        best_w, best_h = w, h
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    d_raw = _get_ci(attr, "Duration", "duration", default=0)
+                    d_int = int(float(d_raw or 0))
+                    if d_int > duration:
+                        duration = d_int
+                except (TypeError, ValueError):
+                    pass
+
+    return best_w, best_h, duration
+
+
+def extract_message_sender_info(msg: Dict[str, Any]) -> Dict[str, str]:
+    """Return `{sender_key, sender_label}` for human-readable grouping in the Inspector."""
+    key = extract_sender_key(msg)
+    raw = msg.get("raw") if isinstance(msg.get("raw"), dict) else {}
+    post_author = str(_get_ci(raw, "PostAuthor", "post_author", default="") or "").strip()
+    if post_author:
+        return {"sender_key": key, "sender_label": post_author}
+    if key == "anon_channel":
+        return {"sender_key": key, "sender_label": "频道主 / 匿名管理员"}
+    if key.startswith("channel:"):
+        return {"sender_key": key, "sender_label": f"频道身份 ({key.split(':', 1)[1]})"}
+    if key.startswith("user:"):
+        return {"sender_key": key, "sender_label": f"用户 #{key.split(':', 1)[1]}"}
+    if key.startswith("chat:"):
+        return {"sender_key": key, "sender_label": f"群组身份 ({key.split(':', 1)[1]})"}
+    return {"sender_key": key, "sender_label": "未知发布者"}
 
 
 def filter_comment_messages(

@@ -794,6 +794,34 @@ class TestWebUIServer(unittest.TestCase):
                 self.assertTrue(matrix[r][c])
         self.assertIn("viewBox=", generate_qr_svg("http://127.0.0.1:18666"))
 
+    def test_batch_preview_selection_local_files_and_temporary_profiles(self) -> None:
+        self.library.record_comic(title="本地", category="全彩条漫", chat="alpha", post_id=10,
+                                  folder_path=str(self.folder_comic_dir))
+        self.library.record_comic(title="无文件", chat="alpha", post_id=11, category="全彩条漫")
+        data = {"links": "t.me/alpha/10-12\ntg://resolve?domain=ALPHA&post=11\n错误行", "preview": True}
+        before = self.config_store.get()
+        status, preview = self._json("/api/jobs/check-duplicates", method="POST", json_body=data)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["stored"] for r in preview["rows"]], [True, False, False])
+        self.assertEqual((preview["repeats"], preview["invalid"]), (1, 1))
+        data.update(selected=[0, 1], batch_profile="video", max_download_files=24)
+        status, result = self._json("/api/jobs", method="POST", json_body=data)
+        self.assertEqual(status, 200)
+        self.assertEqual((result["count"], result["skipped"]), (1, 1))
+        self.assertEqual(result["jobs"][0]["post_id"], 11)
+        opts = result["jobs"][0]["overrides"]
+        self.assertEqual((opts["media_mode"], opts["threads"], opts["max_download_files"]), ("video", 2, 24))
+        self.assertFalse(opts["make_cbz"])
+        self.assertEqual(self.config_store.get(), before)
+        _, preview = self._json("/api/jobs/check-duplicates", method="POST", json_body=data)
+        self.assertTrue(preview["rows"][1]["active"])
+        _, retry = self._json("/api/jobs", method="POST", json_body=data)
+        self.assertEqual(retry["count"], 0)
+        for patch in ({"selected": [-1]}, {"selected": [True]}, {"selected": []}, {"batch_profile": "invalid"}):
+            status, _ = self._json("/api/jobs", method="POST", json_body={**data, **patch})
+            self.assertEqual(status, 400)
+        self.assertEqual(self.config_store.get(), before)
+
     def test_jobs_retry_and_duplicate_check(self) -> None:
         # Record a comic with known Telegram source (chat, post_id)
         self.library.record_comic(

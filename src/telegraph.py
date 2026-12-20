@@ -4,6 +4,7 @@ import concurrent.futures
 import html
 from html.parser import HTMLParser
 import io
+import ipaddress
 import json
 import os
 import re
@@ -113,6 +114,9 @@ class TelegraphDownloadStats:
     quota_reason: str = ""
     chained_pages_followed: int = 0
     mirror_failovers: int = 0
+    item_outcomes: List[Dict[str, Any]] = field(default_factory=list)
+    quota_stopped_page: int = 0
+    quota_remaining_items: int = 0
 
 
 def _cancellable_sleep(seconds: float, cancel_event: Optional[threading.Event]) -> None:
@@ -338,6 +342,36 @@ def _detect_ext_from_bytes_and_headers(
     return ".jpg"
 
 
+def validate_safe_http_url(url: str, *, allow_private_hosts: bool = False) -> str:
+    """Validate URL scheme & host against SSRF / dangerous schemes (`file://`, `javascript:`, `data:`, private IPs) (T21)."""
+    raw = (url or "").strip()
+    parsed = urllib.parse.urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise TelegraphError(f"安全拦截：不允许的 URL 协议（{scheme or '无'}）")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise TelegraphError("安全拦截：URL 缺少有效主机名")
+    if not allow_private_hosts:
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
+            raise TelegraphError(f"安全拦截：禁止访问本地或内网主机（{host}）")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                raise TelegraphError(f"安全拦截：禁止访问私有或回环地址（{host}）")
+        except ValueError:
+            pass
+    return raw
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact proxy credentials, auth tokens, and API secrets from log/error text (T21)."""
+    s = str(text or "")
+    s = re.sub(r"((?:https?|socks5h?|socks4)://[^:\s/@]+:)([^@\s/]+)(@)", r"\1***\3", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?i)(api_hash|bot_token|authorization|password|passwd|secret|token)\s*[:=]\s*([^\s,;'\"]+)", r"\1=***", s)
+    return s
+
+
 def _http_get_bytes(
     opener: urllib.request.OpenerDirector,
     url: str,
@@ -346,6 +380,7 @@ def _http_get_bytes(
     referer: Optional[str] = None,
     byte_limit: Optional[int] = None,
 ) -> Tuple[bytes, str]:
+    validate_safe_http_url(url)
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "*/*",
@@ -354,6 +389,13 @@ def _http_get_bytes(
         headers["Referer"] = referer
     req = urllib.request.Request(url, headers=headers, method="GET")
     with opener.open(req, timeout=timeout) as resp:
+        final_url = ""
+        try:
+            final_url = str(resp.geturl() or "")
+        except Exception:
+            final_url = ""
+        if final_url and final_url != url:
+            validate_safe_http_url(final_url)
         limit = MAX_RESPONSE_BYTES if byte_limit is None else min(byte_limit, MAX_RESPONSE_BYTES)
         headers = getattr(resp, "headers", None) or {}
         declared = str(headers.get("Content-Length", ""))
@@ -691,8 +733,10 @@ def download_telegraph_images(
     image_checks: Optional[ImageChecks] = None,
     follow_chained_links: bool = True,
     max_chain: int = 5,
+    direct_image_entries: Optional[Sequence[Dict[str, Any]]] = None,
+    strict_unknown_quota: bool = False,
 ) -> TelegraphDownloadStats:
-    """Fetch one or more Telegraph/Teletype pages (optionally following chained continuations) and download images."""
+    """Fetch one or more Telegraph/Teletype pages (or strictly execute direct_image_entries) and download images."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -704,85 +748,99 @@ def download_telegraph_images(
             stats.quota_stopped = True
             stats.quota_reason = reason
             return stats
-    tasks: List[Tuple[int, str, str]] = []  # (seq_index, img_url, referer)
+    tasks: List[Tuple[int, str, str, str, int]] = []  # (seq_index, img_url, referer, item_id, logical_slot)
     seq_cursor = max(1, int(start_index))
 
-    seen_pages = set()
-    page_queue: Deque[Tuple[str, bool]] = deque()  # (canonical_url, is_chained)
-    for raw_url in urls:
-        norm = normalize_telegraph_url(raw_url)
-        if not norm:
-            continue
-        canon = norm[0]
-        if canon.lower() in seen_pages:
-            continue
-        seen_pages.add(canon.lower())
-        page_queue.append((canon, False))
-
-    chain_cap = max(0, int(max_chain)) if follow_chained_links else 0
-    chained_enqueued = 0
-
-    while page_queue:
-        canon, is_chained = page_queue.popleft()
-
-        if cancel_event and cancel_event.is_set():
-            raise TelegraphError("任务已被用户取消。")
-
-        try:
-            page = fetch_telegraph_page(
-                canon,
-                proxy=proxy,
-                timeout=timeout,
-                retries=retries,
-                retry_backoff_base=retry_backoff_base,
-                log=log,
-                cancel_event=cancel_event,
-            )
-        except TelegraphError as exc:
-            if cancel_event and cancel_event.is_set():
-                raise
-            stats.failed_pages += 1
-            if log:
-                log(f"[Telegraph] 跳过页面 {canon}：{exc}")
-            continue
-
-        stats.pages_fetched += 1
-        if is_chained:
-            stats.chained_pages_followed += 1
-        if page.title:
-            stats.titles.append(page.title)
-        if page.author_name:
-            stats.authors.append(page.author_name)
-        if page.description:
-            stats.descriptions.append(page.description)
-
-        if log:
-            log(f"[Telegraph] 已解析页面《{page.title}》，发现 {len(page.image_urls)} 张图片")
-
-        for img_url in page.image_urls:
-            tasks.append((seq_cursor, img_url, page.url))
+    if direct_image_entries is not None:
+        # T04: Strictly execute ONLY the locked selected image URLs — ZERO article refetch / ZERO sequel crawling!
+        default_referer = str(urls[0]) if urls else ""
+        for idx, entry in enumerate(direct_image_entries, 1):
+            img_url = str(entry.get("url") or "").strip()
+            if not img_url:
+                continue
+            ref = str(entry.get("article_url") or default_referer)
+            iid = str(entry.get("item_id") or f"tgph_img:{idx}")
+            slot = int(entry.get("slot_index") or entry.get("logical_slot_index") or idx)
+            tasks.append((seq_cursor, img_url, ref, iid, slot))
             seq_cursor += 1
+        stats.pages_fetched = 1 if tasks else 0
+    else:
+        seen_pages = set()
+        page_queue: Deque[Tuple[str, bool]] = deque()  # (canonical_url, is_chained)
+        for raw_url in urls:
+            norm = normalize_telegraph_url(raw_url)
+            if not norm:
+                continue
+            canon = norm[0]
+            if canon.lower() in seen_pages:
+                continue
+            seen_pages.add(canon.lower())
+            page_queue.append((canon, False))
 
-        if follow_chained_links and chained_enqueued < chain_cap:
-            raw_chained = getattr(page, "chained_urls", None) or []
-            to_prepend: List[Tuple[str, bool]] = []
-            for chained_raw in raw_chained:
-                if chained_enqueued >= chain_cap:
-                    break
-                c_norm = normalize_telegraph_url(chained_raw)
-                if not c_norm:
-                    continue
-                c_canon = c_norm[0]
-                if c_canon.lower() in seen_pages:
-                    continue
-                seen_pages.add(c_canon.lower())
-                chained_enqueued += 1
-                to_prepend.append((c_canon, True))
+        chain_cap = max(0, int(max_chain)) if follow_chained_links else 0
+        chained_enqueued = 0
+
+        while page_queue:
+            canon, is_chained = page_queue.popleft()
+
+            if cancel_event and cancel_event.is_set():
+                raise TelegraphError("任务已被用户取消。")
+
+            try:
+                page = fetch_telegraph_page(
+                    canon,
+                    proxy=proxy,
+                    timeout=timeout,
+                    retries=retries,
+                    retry_backoff_base=retry_backoff_base,
+                    log=log,
+                    cancel_event=cancel_event,
+                )
+            except TelegraphError as exc:
+                if cancel_event and cancel_event.is_set():
+                    raise
+                stats.failed_pages += 1
                 if log:
-                    log(f"[Telegraph] 发现多P续篇链接，自动排队追踪：{c_canon}")
-            # Prepend in original order so each seed comic's parts remain contiguous
-            for item in reversed(to_prepend):
-                page_queue.appendleft(item)
+                    log(f"[Telegraph] 跳过页面 {canon}：{exc}")
+                continue
+
+            stats.pages_fetched += 1
+            if is_chained:
+                stats.chained_pages_followed += 1
+            if page.title:
+                stats.titles.append(page.title)
+            if page.author_name:
+                stats.authors.append(page.author_name)
+            if page.description:
+                stats.descriptions.append(page.description)
+
+            if log:
+                log(f"[Telegraph] 已解析页面《{page.title}》，发现 {len(page.image_urls)} 张图片")
+
+            for img_url in page.image_urls:
+                tasks.append((seq_cursor, img_url, page.url, f"tgph:{seq_cursor}", seq_cursor))
+                seq_cursor += 1
+
+            if follow_chained_links and chained_enqueued < chain_cap:
+                raw_chained = getattr(page, "chained_urls", None) or []
+                to_prepend: List[Tuple[str, bool]] = []
+                for chained_raw in raw_chained:
+                    if chained_enqueued >= chain_cap:
+                        break
+                    c_norm = normalize_telegraph_url(chained_raw)
+                    if not c_norm:
+                        continue
+                    c_canon = c_norm[0]
+                    if c_canon.lower() in seen_pages:
+                        continue
+                    seen_pages.add(c_canon.lower())
+                    chained_enqueued += 1
+                    to_prepend.append((c_canon, True))
+                    if log:
+                        log(f"[Telegraph] 发现多P续篇链接，自动排队追踪：{c_canon}")
+                # Prepend in original order so each seed comic's parts remain contiguous
+                for item in reversed(to_prepend):
+                    page_queue.appendleft(item)
 
     # Pre-download quota truncation in ascending page order
     truncated_by_quota = False
@@ -861,9 +919,9 @@ def download_telegraph_images(
             return True
         return False
 
-    def _download_single(item: Tuple[int, str, str]) -> bool:
+    def _download_single(item: Tuple[int, str, str, str, int]) -> bool:
         nonlocal done_count, failed_count, total_bytes, mirror_failover_count
-        seq_id, img_url, referer = item
+        seq_id, img_url, referer, item_id, logical_slot = item
         last_exc: Optional[Exception] = None
         mirror_url = get_telegraph_mirror_url(img_url)
         eff_retries = max(1, int(retries))
@@ -878,75 +936,146 @@ def download_telegraph_images(
         else:
             candidate_urls = [img_url] * eff_retries
 
-        total_attempts = len(candidate_urls)
-        for attempt, attempt_url in enumerate(candidate_urls, start=1):
-            if cancel_event and cancel_event.is_set():
+        # T09: Atomically reserve slot BEFORE issuing any network request!
+        res_id = 0
+        if quota_guard is not None:
+            ok_res, res_reason, res_id = quota_guard.reserve_slot(
+                0,
+                unknown_size=True,
+                strict_unknown=bool(strict_unknown_quota),
+            )
+            if not ok_res:
+                with progress_lock:
+                    if not quota_reason_box:
+                        quota_reason_box.append(res_reason)
+                    quota_stop_event.set()
+                    if not stats.quota_stopped_page:
+                        stats.quota_stopped_page = logical_slot
+                    stats.item_outcomes.append(
+                        {
+                            "item_id": item_id,
+                            "slot_index": logical_slot,
+                            "url": img_url,
+                            "status": "quota_stopped",
+                            "error": res_reason,
+                            "retries": 0,
+                        }
+                    )
                 return False
-            with progress_lock:
-                if _check_quota_locked():
-                    return False
-            tmp_path: Optional[Path] = None
-            try:
-                remaining = quota_guard.remaining_bytes() if quota_guard else None
-                limits = {"byte_limit": remaining} if remaining is not None else {}
-                data, content_type = _http_get_bytes(
-                    opener, attempt_url, timeout=timeout, referer=referer, **limits,
-                )
+
+        committed_or_released = False
+        observed_bytes = 0
+        total_attempts = len(candidate_urls)
+        try:
+            for attempt, attempt_url in enumerate(candidate_urls, start=1):
                 if cancel_event and cancel_event.is_set():
                     return False
-                if remaining is not None and len(data) > remaining:
-                    with progress_lock:
-                        total_bytes += remaining
-                        _check_quota_locked()
-                    return False
-                if not data:
-                    raise OSError("空响应 (0 字节)")
-                head_low = data[:64].lstrip().lower()
-                if head_low.startswith((b"<!doctype", b"<html", b"<head")):
-                    raise OSError("服务器返回了 HTML 错误页而非图片")
-
-                if quota_stop_event.is_set():
-                    return False
-
-                ext = _detect_ext_from_bytes_and_headers(attempt_url, content_type, data)
-                final_path = dest_dir / f"{seq_id:06d}_tgph{ext}"
-                tmp_path = final_path.with_name(final_path.name + ".tmp")
-                tmp_path.write_bytes(data)
-                valid, _, _, reason = checks.inspect(tmp_path)
-                if not valid:
-                    raise OSError(reason)
                 with progress_lock:
-                    if quota_stop_event.is_set() or (cancel_event and cancel_event.is_set()):
-                        tmp_path.unlink()
+                    if _check_quota_locked():
                         return False
-                    os.replace(str(tmp_path), str(final_path))
-                    done_count += 1
-                    total_bytes += len(data)
-                    if mirror_url and attempt_url == mirror_url:
-                        mirror_failover_count += 1
-                    _check_quota_locked()
-                    if on_progress:
-                        on_progress(done_count, len(tasks))
-                return True
-            except Exception as exc:
-                last_exc = exc
-                if tmp_path and tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
-                if quota_stop_event.is_set():
-                    return False
-                if attempt < total_attempts:
-                    next_url = candidate_urls[attempt]
-                    if log and mirror_url and next_url != attempt_url:
-                        log(f"[Telegraph] 第 {seq_id} 张图片主节点异常，切换镜像重试：{next_url} ({exc})")
-                    _cancellable_sleep(retry_backoff_base * (2 ** (attempt - 1)), cancel_event)
+                tmp_path: Optional[Path] = None
+                try:
+                    remaining = quota_guard.remaining_bytes() if quota_guard else None
+                    limits = {"byte_limit": remaining} if remaining is not None else {}
+                    data, content_type = _http_get_bytes(
+                        opener, attempt_url, timeout=timeout, referer=referer, **limits,
+                    )
+                    observed_bytes = max(observed_bytes, len(data))
+                    if cancel_event and cancel_event.is_set():
+                        return False
+                    if remaining is not None and len(data) > remaining:
+                        with progress_lock:
+                            total_bytes += remaining
+                            if quota_guard is not None and res_id:
+                                quota_guard.release_slot(res_id, observed_bytes=remaining)
+                                committed_or_released = True
+                            if not stats.quota_stopped_page:
+                                stats.quota_stopped_page = logical_slot
+                            _check_quota_locked()
+                        return False
+                    if not data:
+                        raise OSError("空响应 (0 字节)")
+                    head_low = data[:64].lstrip().lower()
+                    if head_low.startswith((b"<!doctype", b"<html", b"<head")):
+                        raise OSError("服务器返回了 HTML 错误页而非图片")
+
+                    if quota_stop_event.is_set():
+                        return False
+
+                    ext = _detect_ext_from_bytes_and_headers(attempt_url, content_type, data)
+                    final_path = dest_dir / f"{seq_id:06d}_tgph{ext}"
+                    tmp_path = final_path.with_name(final_path.name + ".tmp")
+                    tmp_path.write_bytes(data)
+                    valid, _, _, reason = checks.inspect(tmp_path)
+                    if not valid:
+                        raise OSError(reason)
+                    with progress_lock:
+                        if quota_stop_event.is_set() or (cancel_event and cancel_event.is_set()):
+                            tmp_path.unlink()
+                            return False
+                        os.replace(str(tmp_path), str(final_path))
+                        done_count += 1
+                        total_bytes += len(data)
+                        if quota_guard is not None and res_id:
+                            # Commit exact bytes for this slot without double-counting with tick()
+                            with quota_guard._lock:
+                                quota_guard._reservations.pop(int(res_id), None)
+                                quota_guard.current_bytes = max(quota_guard.current_bytes, base_bytes + total_bytes)
+                                if quota_guard.current_bytes > quota_guard.observed_floor_bytes:
+                                    quota_guard.observed_floor_bytes = quota_guard.current_bytes
+                                quota_guard.current_files = max(quota_guard.current_files, base_files + done_count)
+                            committed_or_released = True
+                        if mirror_url and attempt_url == mirror_url:
+                            mirror_failover_count += 1
+                        stats.item_outcomes.append(
+                            {
+                                "item_id": item_id,
+                                "slot_index": logical_slot,
+                                "url": img_url,
+                                "status": "verified",
+                                "filename": final_path.name,
+                                "size_bytes": len(data),
+                                "verify_basis": "image_decode",
+                                "retries": attempt - 1,
+                                "error": "",
+                            }
+                        )
+                        _check_quota_locked()
+                        if on_progress:
+                            on_progress(done_count, len(tasks))
+                    return True
+                except Exception as exc:
+                    last_exc = exc
+                    if tmp_path and tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                    if quota_stop_event.is_set():
+                        return False
+                    if attempt < total_attempts:
+                        next_url = candidate_urls[attempt]
+                        if log and mirror_url and next_url != attempt_url:
+                            log(f"[Telegraph] 第 {seq_id} 张图片主节点异常，切换镜像重试：{next_url} ({exc})")
+                        _cancellable_sleep(retry_backoff_base * (2 ** (attempt - 1)), cancel_event)
+        finally:
+            if quota_guard is not None and res_id and not committed_or_released:
+                quota_guard.release_slot(res_id, observed_bytes=observed_bytes)
 
         if quota_stop_event.is_set():
             return False
         with progress_lock:
             failed_count += 1
+            stats.item_outcomes.append(
+                {
+                    "item_id": item_id,
+                    "slot_index": logical_slot,
+                    "url": img_url,
+                    "status": "failed",
+                    "error": str(last_exc or "下载失败"),
+                    "retries": total_attempts,
+                }
+            )
         if log:
             log(f"[Telegraph] 第 {seq_id} 张图片下载失败（已尝试 {total_attempts} 次）：{img_url} ({last_exc})")
         return False
@@ -992,9 +1121,15 @@ def download_telegraph_images(
     if quota_reason_box:
         stats.quota_stopped = True
         stats.quota_reason = quota_reason_box[0]
+        stats.quota_remaining_items = max(0, len(tasks) - done_count)
+        if not stats.quota_stopped_page:
+            stats.quota_stopped_page = done_count + 1
     elif truncated_by_quota and done_count > 0:
         stats.quota_stopped = True
         stats.quota_reason = truncated_reason
+        stats.quota_remaining_items = max(0, len(tasks) - done_count)
+        if not stats.quota_stopped_page:
+            stats.quota_stopped_page = done_count + 1
         if quota_guard is not None:
             quota_guard.mark_triggered(truncated_reason)
     return stats
@@ -1014,7 +1149,7 @@ def download_comic_from_telegraph(
     follow_chained_links: bool = True,
     max_chain: int = 5,
 ) -> "DownloadResult":
-    """Download a direct telegra.ph / graph.org comic URL and feed into categorizer + packager."""
+    """Download a direct telegra.ph / graph.org comic URL (honoring locked_manifest selective items!) and feed into packager."""
     from .tdl_engine import (
         BYTES_PER_GB,
         QuotaExceededError,
@@ -1030,10 +1165,35 @@ def download_comic_from_telegraph(
     if eff_guard is None and (opts.max_download_gb > 0 or opts.max_download_files > 0):
         eff_guard = QuotaGuard.from_options(opts)
 
+    locked_manifest = opts.locked_manifest if isinstance(opts.locked_manifest, dict) else None
+    direct_entries: Optional[List[Dict[str, Any]]] = None
+    eff_follow_chained = follow_chained_links
+    eff_max_chain = max_chain
+    seed_urls: List[str] = [link.canonical_url]
+
+    if locked_manifest is not None:
+        locked_items = [x for x in (locked_manifest.get("items") or []) if isinstance(x, dict)]
+        if not locked_items:
+            raise TdlError("锁定清单为空，未执行 Telegraph 下载。")
+        # T04: When executing a locked manifest, download ONLY the explicitly locked image URLs
+        # and NEVER auto-crawl sequels unless user explicitly selected sequel URLs!
+        direct_entries = locked_items
+        eff_follow_chained = bool(locked_manifest.get("follow_sequels", False))
+        selected_sequels = [
+            str(u).strip()
+            for u in (locked_manifest.get("selected_sequel_urls") or [])
+            if str(u or "").strip()
+        ]
+        if not eff_follow_chained:
+            eff_max_chain = 0
+
     work_dir = download_workspace(opts.output_dir)
     try:
         on_progress("解析 Telegraph 页面图片列表", 15)
-        log(f"开始处理 Telegraph 漫画：{link.canonical_url}")
+        if direct_entries is not None:
+            log(f"[清单锁定] 严格下载已选定的 {len(direct_entries)} 张 Telegraph 图片（不追踪未选续篇）")
+        else:
+            log(f"开始处理 Telegraph 漫画：{link.canonical_url}")
         raw_comments_dir = work_dir / "raw_comments"
         raw_comments_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1044,8 +1204,9 @@ def download_comic_from_telegraph(
                 on_page_progress(done, total)
 
         checks = ImageChecks()
+        strict_unk = str(getattr(opts, "unknown_size_policy", "") or "") == "strict_block"
         stats = download_telegraph_images(
-            [link.canonical_url],
+            seed_urls,
             raw_comments_dir,
             image_checks=checks,
             proxy=opts.proxy,
@@ -1056,9 +1217,49 @@ def download_comic_from_telegraph(
             cancel_event=cancel_event,
             on_quota_tick=on_quota_tick,
             quota_guard=eff_guard,
-            follow_chained_links=follow_chained_links,
-            max_chain=max_chain,
+            follow_chained_links=eff_follow_chained,
+            max_chain=eff_max_chain,
+            direct_image_entries=direct_entries,
+            strict_unknown_quota=strict_unk,
         )
+
+        # If user explicitly selected additional sequel URLs in locked_manifest, fetch them separately
+        if locked_manifest is not None and not stats.quota_stopped:
+            selected_sequels = [
+                str(u).strip()
+                for u in (locked_manifest.get("selected_sequel_urls") or [])
+                if str(u or "").strip() and str(u).strip().lower() != link.canonical_url.lower()
+            ]
+            if selected_sequels:
+                seq_stats = download_telegraph_images(
+                    selected_sequels,
+                    raw_comments_dir,
+                    image_checks=checks,
+                    proxy=opts.proxy,
+                    concurrency=max(2, min(8, opts.limit or 4)),
+                    retries=3,
+                    start_index=stats.expected_images + 1,
+                    log=log,
+                    on_progress=_page_cb,
+                    cancel_event=cancel_event,
+                    on_quota_tick=on_quota_tick,
+                    quota_guard=eff_guard,
+                    base_bytes=stats.downloaded_bytes,
+                    base_files=stats.downloaded_images,
+                    follow_chained_links=False,
+                    max_chain=0,
+                    strict_unknown_quota=strict_unk,
+                )
+                stats.expected_images += seq_stats.expected_images
+                stats.downloaded_images += seq_stats.downloaded_images
+                stats.failed_images += seq_stats.failed_images
+                stats.downloaded_bytes += seq_stats.downloaded_bytes
+                stats.item_outcomes.extend(seq_stats.item_outcomes)
+                if seq_stats.quota_stopped:
+                    stats.quota_stopped = True
+                    stats.quota_reason = seq_stats.quota_reason
+                    stats.quota_stopped_page = seq_stats.quota_stopped_page
+                    stats.quota_remaining_items = seq_stats.quota_remaining_items
 
         if stats.downloaded_images == 0:
             if stats.quota_stopped:
@@ -1075,11 +1276,15 @@ def download_comic_from_telegraph(
         )
         raw_title = (
             opts.custom_title.strip()
+            or (str(locked_manifest.get("title") or "").strip() if locked_manifest else "")
             or (stats.titles[0] if stats.titles else "")
             or fallback_title
         )
-        caption = "\n".join(stats.descriptions)
-        author_hint = stats.authors[0] if stats.authors else ""
+        caption = "\n".join(stats.descriptions) or (str(locked_manifest.get("caption") or "") if locked_manifest else "")
+        author_hint = (
+            (stats.authors[0] if stats.authors else "")
+            or (str(locked_manifest.get("author_name") or "") if locked_manifest else "")
+        )
 
         on_progress("智能分类并打包漫画", 90)
         result = classify_and_package_comic(
@@ -1094,6 +1299,7 @@ def download_comic_from_telegraph(
             source_kind="telegraph",
             engine_used="telegraph",
             image_checks=checks,
+            image_outcomes=stats.item_outcomes,
             expected_pages=stats.expected_images,
             downloaded_pages=stats.downloaded_images,
             author_hint=author_hint,
@@ -1101,6 +1307,14 @@ def download_comic_from_telegraph(
             quota_stopped=stats.quota_stopped,
             quota_reason=stats.quota_reason,
         )
+        if locked_manifest is not None:
+            result.scope_used = str(locked_manifest.get("scope") or opts.scope or "custom_files")
+            result.manifest_hash = str(locked_manifest.get("manifest_hash") or opts.manifest_hash or "")
+        result.item_outcomes = list(stats.item_outcomes)
+        result.quota_stopped_page = int(stats.quota_stopped_page or 0)
+        result.quota_remaining_items = int(stats.quota_remaining_items or 0)
+        if stats.failed_images > 0 and not stats.quota_stopped and not result.incomplete_reason:
+            result.incomplete_reason = f"有 {stats.failed_images} 张 Telegraph 图片下载失败，可仅补取缺失项。"
         total_pages = result.cover_count + result.image_count
         if result.incomplete_reason:
             on_progress("下载不完整，可重试", 100)

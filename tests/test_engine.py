@@ -391,7 +391,7 @@ class TestFullPipelineRetryDedupFallback(unittest.TestCase):
                 self.assertIsNotNone(st1["comic_id"])
                 self.assertEqual(st1["source_kind"], "telegram")
 
-                # Verify ALL 41 JobState.to_dict() keys are present
+                # Verify ALL 54 JobState.to_dict() keys are present (including P0 3-state verification fields)
                 expected_state_keys = {
                     "id", "url", "chat", "post_id", "engine", "status", "stage", "percent",
                     "created_at", "finished_at", "title", "image_count", "cover_count",
@@ -402,6 +402,10 @@ class TestFullPipelineRetryDedupFallback(unittest.TestCase):
                     "video_count", "novel_count", "downloaded_bytes", "quota_stopped",
                     "quota_reason", "content_type", "media_mode",
                     "speed_bps", "eta_seconds", "resumable",
+                    "comment_id", "scope", "manifest_hash", "locked_item_count",
+                    "scope_verified", "comment_scan_status", "media_verified",
+                    "archive_built", "full_book_complete", "delivery_badge",
+                    "quota_stopped_page", "quota_remaining_items", "scan_diagnostics",
                 }
                 self.assertEqual(set(st1.keys()), expected_state_keys)
 

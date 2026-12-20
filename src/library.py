@@ -791,6 +791,51 @@ class ComicLibrary:
             for col in _PATH_COLUMNS:
                 conn.execute(f"CREATE INDEX IF NOT EXISTS idx_comics_{col} ON comics ({col} COLLATE {_PATH_COLLATION})")
 
+            # File-level downloaded asset ledger (supports per-comment & cross-channel media_key dedup)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS downloaded_assets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_key TEXT NOT NULL DEFAULT '',
+                    source_chat_id TEXT NOT NULL DEFAULT '',
+                    post_id INTEGER NOT NULL DEFAULT 0,
+                    msg_id INTEGER NOT NULL DEFAULT 0,
+                    origin TEXT NOT NULL DEFAULT 'comment',
+                    media_key TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    filename TEXT NOT NULL DEFAULT '',
+                    comic_id TEXT NOT NULL DEFAULT '',
+                    local_path TEXT NOT NULL DEFAULT '',
+                    downloaded_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_chat_msg ON downloaded_assets (LOWER(chat_key), msg_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_source_msg ON downloaded_assets (source_chat_id, msg_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_media_key ON downloaded_assets (media_key)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_comic_id ON downloaded_assets (comic_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reading_progress (
+                    comic_id TEXT PRIMARY KEY,
+                    page_index INTEGER NOT NULL DEFAULT 0,
+                    file_index INTEGER NOT NULL DEFAULT 0,
+                    char_offset INTEGER NOT NULL DEFAULT 0,
+                    bookmark_note TEXT NOT NULL DEFAULT '',
+                    encoding TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ComicRecord:
         keys = set(row.keys())
@@ -857,6 +902,317 @@ class ComicLibrary:
                     rec = self._row_to_record(row)
                     found[(rec.chat.lower(), rec.post_id)] = rec
         return found
+
+    def record_downloaded_assets(
+        self,
+        comic_id: str,
+        assets: Sequence[Dict[str, Any]],
+    ) -> int:
+        """Persist file-level downloaded message/media ledger rows linked to `comic_id`."""
+        if not comic_id or not assets:
+            return 0
+        now = time.time()
+        rows_to_insert: List[Tuple[Any, ...]] = []
+        seen = set()
+        for item in assets:
+            if not isinstance(item, dict):
+                continue
+            chat_key = str(item.get("chat_key") or item.get("chat") or "").strip().lstrip("@").lower()
+            source_chat_id = str(item.get("source_chat_id") or item.get("chat_id") or "").strip()
+            try:
+                post_id = max(0, int(item.get("post_id") or 0))
+            except (TypeError, ValueError):
+                post_id = 0
+            try:
+                msg_id = max(0, int(item.get("msg_id") or 0))
+            except (TypeError, ValueError):
+                msg_id = 0
+            origin = str(item.get("origin") or "comment").strip().lower() or "comment"
+            media_key = str(item.get("media_key") or "").strip()
+            try:
+                file_size = max(0, int(item.get("file_size") or item.get("size_bytes") or 0))
+            except (TypeError, ValueError):
+                file_size = 0
+            filename = str(item.get("filename") or "").strip()
+            local_path = str(item.get("local_path") or "").strip()
+            if not (msg_id or media_key):
+                continue
+            dedup = (chat_key, source_chat_id, post_id, msg_id, media_key)
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            rows_to_insert.append(
+                (
+                    chat_key,
+                    source_chat_id,
+                    post_id,
+                    msg_id,
+                    origin,
+                    media_key,
+                    file_size,
+                    filename,
+                    str(comic_id),
+                    local_path,
+                    now,
+                )
+            )
+        if not rows_to_insert:
+            return 0
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO downloaded_assets (
+                    chat_key, source_chat_id, post_id, msg_id, origin,
+                    media_key, file_size, filename, comic_id, local_path, downloaded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+        return len(rows_to_insert)
+
+    def find_downloaded_assets(
+        self,
+        *,
+        chat_keys: Sequence[str] = (),
+        source_chat_ids: Sequence[str] = (),
+        msg_ids: Sequence[int] = (),
+        media_keys: Sequence[str] = (),
+    ) -> Dict[str, Dict[Any, Dict[str, Any]]]:
+        """Look up already-downloaded file records verified against still-present local comics."""
+        clean_chats = [str(c).strip().lstrip("@").lower() for c in chat_keys if str(c or "").strip()]
+        clean_src_ids = [str(c).strip() for c in source_chat_ids if str(c or "").strip()]
+        clean_mids = sorted({int(m) for m in msg_ids if m and int(m) > 0})
+        clean_mkeys = sorted({str(k).strip() for k in media_keys if str(k or "").strip()})
+
+        by_msg: Dict[int, Dict[str, Any]] = {}
+        by_source_msg: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        by_media_key: Dict[str, Dict[str, Any]] = {}
+        if not clean_mids and not clean_mkeys:
+            return {"by_msg": by_msg, "by_source_msg": by_source_msg, "by_media_key": by_media_key}
+
+        comic_cache: Dict[str, Optional[ComicRecord]] = {}
+        avail_cache: Dict[str, bool] = {}
+
+        def _comic_if_available(cid: str) -> Optional[ComicRecord]:
+            if cid not in comic_cache:
+                comic_cache[cid] = self.get_comic(cid)
+                rec = comic_cache[cid]
+                avail_cache[cid] = bool(rec and self.available_source(rec, allow_metadata=True))
+            return comic_cache[cid] if avail_cache.get(cid) else None
+
+        def _asset_file_verified(rec: ComicRecord, local_path_str: str) -> bool:
+            """Verify that a recorded local asset file or its parent archive is actually present on disk."""
+            lp = (local_path_str or "").strip()
+            if lp:
+                try:
+                    p = Path(lp)
+                    if p.is_file() and p.stat().st_size > 0:
+                        return True
+                    # If the raw image was deleted after CBZ packaging, check CBZ member presence
+                    if rec.cbz_path and Path(rec.cbz_path).is_file():
+                        import zipfile
+                        with zipfile.ZipFile(rec.cbz_path, "r") as zf:
+                            names = set(zf.namelist())
+                            if p.name in names:
+                                return True
+                    return False
+                except OSError:
+                    return False
+            return self.available_source(rec, allow_metadata=False) or not (rec.folder_path or rec.cbz_path or rec.pdf_path)
+
+        with self._lock, self._connect() as conn:
+            if clean_mids and (clean_chats or clean_src_ids):
+                for start in range(0, len(clean_mids), 400):
+                    batch = clean_mids[start : start + 400]
+                    mid_slots = ",".join("?" for _ in batch)
+                    clauses: List[str] = []
+                    params: List[Any] = []
+                    if clean_src_ids:
+                        s_slots = ",".join("?" for _ in clean_src_ids)
+                        clauses.append(f"source_chat_id IN ({s_slots})")
+                        params.extend(clean_src_ids)
+                        if clean_chats:
+                            # Only fall back to chat_key for legacy rows lacking source_chat_id;
+                            # never cross-match two different discussion groups with the same msg_id!
+                            c_slots = ",".join("?" for _ in clean_chats)
+                            clauses.append(f"(COALESCE(source_chat_id, '') = '' AND LOWER(chat_key) IN ({c_slots}))")
+                            params.extend(clean_chats)
+                    elif clean_chats:
+                        c_slots = ",".join("?" for _ in clean_chats)
+                        clauses.append(f"LOWER(chat_key) IN ({c_slots})")
+                        params.extend(clean_chats)
+                    params.extend(batch)
+                    rows = conn.execute(
+                        f"SELECT * FROM downloaded_assets WHERE ({' OR '.join(clauses)}) "
+                        f"AND msg_id IN ({mid_slots}) ORDER BY downloaded_at DESC",
+                        params,
+                    ).fetchall()
+                    for row in rows:
+                        mid = int(row["msg_id"] or 0)
+                        src_cid = str(row["source_chat_id"] or "").strip()
+                        if mid <= 0:
+                            continue
+                        rec = _comic_if_available(str(row["comic_id"] or ""))
+                        if rec is None:
+                            continue
+                        lp_str = str(row["local_path"] or "")
+                        if not _asset_file_verified(rec, lp_str):
+                            continue
+                        info = {
+                            "comic_id": rec.id,
+                            "title": rec.title,
+                            "category": rec.category,
+                            "local_path": lp_str,
+                            "source_chat_id": src_cid,
+                            "match_type": "msg_id",
+                            "verified_on_disk": True,
+                        }
+                        if (src_cid, mid) not in by_source_msg:
+                            by_source_msg[(src_cid, mid)] = info
+                        if mid not in by_msg:
+                            by_msg[mid] = info
+
+            if clean_mkeys:
+                for start in range(0, len(clean_mkeys), 400):
+                    batch = clean_mkeys[start : start + 400]
+                    k_slots = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT * FROM downloaded_assets WHERE media_key IN ({k_slots}) "
+                        "ORDER BY downloaded_at DESC",
+                        batch,
+                    ).fetchall()
+                    for row in rows:
+                        mk = str(row["media_key"] or "").strip()
+                        if not mk or mk in by_media_key:
+                            continue
+                        rec = _comic_if_available(str(row["comic_id"] or ""))
+                        if rec is None:
+                            continue
+                        lp_str = str(row["local_path"] or "")
+                        if not _asset_file_verified(rec, lp_str):
+                            continue
+                        by_media_key[mk] = {
+                            "comic_id": rec.id,
+                            "title": rec.title,
+                            "category": rec.category,
+                            "local_path": lp_str,
+                            "source_chat_id": str(row["source_chat_id"] or "").strip(),
+                            "match_type": "media_key",
+                            "verified_on_disk": True,
+                        }
+
+        return {"by_msg": by_msg, "by_source_msg": by_source_msg, "by_media_key": by_media_key}
+
+    def has_downloaded_comment(
+        self,
+        chat: str,
+        post_id: int,
+        comment_id: int,
+        *,
+        source_chat_id: str = "",
+    ) -> Optional[ComicRecord]:
+        """Return the ComicRecord if a specific comment message has already been downloaded locally."""
+        clean_chat = (chat or "").strip().lstrip("@").lower()
+        clean_src = str(source_chat_id or "").strip()
+        if not clean_chat or not comment_id:
+            return None
+        with self._lock, self._connect() as conn:
+            if clean_src:
+                row = conn.execute(
+                    "SELECT comic_id FROM downloaded_assets "
+                    "WHERE source_chat_id = ? AND msg_id = ? "
+                    "ORDER BY downloaded_at DESC LIMIT 1",
+                    (clean_src, int(comment_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT comic_id FROM downloaded_assets "
+                    "WHERE LOWER(chat_key) = ? AND msg_id = ? "
+                    "AND (post_id = ? OR post_id = 0) "
+                    "ORDER BY downloaded_at DESC LIMIT 1",
+                    (clean_chat, int(comment_id), int(post_id or 0)),
+                ).fetchone()
+            if row and row["comic_id"]:
+                rec = self.get_comic(str(row["comic_id"]))
+                if rec and self.available_source(rec):
+                    return rec
+            # Also check source_url match for comment-scoped entries
+            suffix = f"?comment={int(comment_id)}"
+            row2 = conn.execute(
+                "SELECT * FROM comics WHERE LOWER(source_url) LIKE ? ORDER BY updated_at DESC LIMIT 1",
+                (f"%/{clean_chat}/{int(post_id)}{suffix}",),
+            ).fetchone()
+            if row2:
+                rec2 = self._row_to_record(row2)
+                if self.available_source(rec2):
+                    return rec2
+        return None
+
+    def verify_comic_artifacts(self, comic_id: str) -> Dict[str, Any]:
+        """Verify actual on-disk files, CBZ members + ComicInfo.xml, and PDF integrity for a comic."""
+        rec = self.get_comic(comic_id)
+        if rec is None:
+            return {"ok": False, "exists": False, "error": "未找到该作品记录"}
+        folder_ok = False
+        folder_images = 0
+        if rec.folder_path:
+            fp = Path(rec.folder_path)
+            if fp.is_dir():
+                folder_images = sum(
+                    1 for p in fp.iterdir()
+                    if p.is_file() and p.suffix.lower() in IMAGE_EXTS and p.stat().st_size > 0
+                )
+                folder_ok = folder_images > 0 or any(p.is_file() and p.stat().st_size > 0 for p in fp.iterdir())
+        cbz_ok = False
+        cbz_members = 0
+        cbz_has_meta = False
+        cbz_error = ""
+        if rec.cbz_path:
+            cp = Path(rec.cbz_path)
+            if cp.is_file() and cp.stat().st_size > 0:
+                try:
+                    import zipfile
+                    with zipfile.ZipFile(cp, "r") as zf:
+                        bad = zf.testzip()
+                        if bad is not None:
+                            cbz_error = f"CBZ 成员损坏：{bad}"
+                        else:
+                            names = zf.namelist()
+                            cbz_has_meta = "ComicInfo.xml" in names
+                            cbz_members = sum(1 for n in names if Path(n).suffix.lower() in IMAGE_EXTS)
+                            cbz_ok = cbz_members > 0
+                except Exception as exc:
+                    cbz_error = f"CBZ 无法打开：{exc}"
+            else:
+                cbz_error = "CBZ 文件缺失或为空"
+        pdf_ok = False
+        pdf_error = ""
+        if rec.pdf_path:
+            pp = Path(rec.pdf_path)
+            if pp.is_file() and pp.stat().st_size > 8:
+                try:
+                    with pp.open("rb") as fh:
+                        head = fh.read(5)
+                    pdf_ok = head == b"%PDF-"
+                    if not pdf_ok:
+                        pdf_error = "PDF 文件头无效"
+                except OSError as exc:
+                    pdf_error = f"PDF 读取失败：{exc}"
+            else:
+                pdf_error = "PDF 文件缺失或为空"
+        return {
+            "ok": folder_ok or cbz_ok or pdf_ok,
+            "exists": True,
+            "comic_id": rec.id,
+            "folder_ok": folder_ok,
+            "folder_images": folder_images,
+            "cbz_ok": cbz_ok,
+            "cbz_members": cbz_members,
+            "cbz_has_comicinfo": cbz_has_meta,
+            "cbz_error": cbz_error,
+            "pdf_ok": pdf_ok,
+            "pdf_error": pdf_error,
+        }
 
     def available_source(self, rec: ComicRecord, *, allow_metadata: bool = False) -> bool:
         """Picker hints may include metadata-only rows. Never skip missing artifacts."""
@@ -1679,6 +2035,7 @@ class ComicLibrary:
                 shutil.rmtree(reader_cache, ignore_errors=True)
 
             with self._connect() as conn:
+                conn.execute("DELETE FROM downloaded_assets WHERE comic_id = ?", (rec.id,))
                 conn.execute("DELETE FROM comics WHERE id = ?", (rec.id,))
             return True
 
@@ -2239,6 +2596,76 @@ class ComicLibrary:
                 return [(p_path, "archive", p_path.name)]
         return []
 
+    def get_reading_progress(self, comic_id: str) -> Dict[str, Any]:
+        """Return persisted reading progress / bookmark for `comic_id` (T20)."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM reading_progress WHERE comic_id = ?", (str(comic_id),)).fetchone()
+            if row is None:
+                return {
+                    "comic_id": str(comic_id),
+                    "page_index": 0,
+                    "file_index": 0,
+                    "char_offset": 0,
+                    "bookmark_note": "",
+                    "encoding": "",
+                    "updated_at": 0.0,
+                }
+            return {
+                "comic_id": str(row["comic_id"]),
+                "page_index": int(row["page_index"] or 0),
+                "file_index": int(row["file_index"] or 0),
+                "char_offset": int(row["char_offset"] or 0),
+                "bookmark_note": str(row["bookmark_note"] or ""),
+                "encoding": str(row["encoding"] or ""),
+                "updated_at": float(row["updated_at"] or 0.0),
+            }
+
+    def list_all_reading_progress(self) -> Dict[str, Dict[str, Any]]:
+        """Return map of comic_id -> reading progress for real offline-pack planning (T19/T20)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM reading_progress").fetchall()
+            return {
+                str(r["comic_id"]): {
+                    "comic_id": str(r["comic_id"]),
+                    "page_index": int(r["page_index"] or 0),
+                    "file_index": int(r["file_index"] or 0),
+                    "char_offset": int(r["char_offset"] or 0),
+                    "bookmark_note": str(r["bookmark_note"] or ""),
+                    "encoding": str(r["encoding"] or ""),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in rows
+            }
+
+    def save_reading_progress(
+        self,
+        comic_id: str,
+        *,
+        page_index: Optional[int] = None,
+        file_index: Optional[int] = None,
+        char_offset: Optional[int] = None,
+        bookmark_note: Optional[str] = None,
+        encoding: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persist reading position / bookmark for `comic_id` cleanly (T20)."""
+        cur = self.get_reading_progress(comic_id)
+        new_page = max(0, int(page_index)) if page_index is not None else cur["page_index"]
+        new_file = max(0, int(file_index)) if file_index is not None else cur["file_index"]
+        new_off = max(0, int(char_offset)) if char_offset is not None else cur["char_offset"]
+        new_note = str(bookmark_note)[:240] if bookmark_note is not None else cur["bookmark_note"]
+        new_enc = str(encoding)[:32] if encoding is not None else cur["encoding"]
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO reading_progress (
+                    comic_id, page_index, file_index, char_offset, bookmark_note, encoding, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (str(comic_id), new_page, new_file, new_off, new_note, new_enc, now),
+            )
+        return self.get_reading_progress(comic_id)
+
     def list_media_files(self, comic_id: str) -> List[Dict[str, Any]]:
         """Return ordered metadata for video, novel, and attachment files belonging to `comic_id`."""
         rec = self.get_comic(comic_id)
@@ -2252,6 +2679,9 @@ class ComicLibrary:
                 size_bytes = int(path.stat().st_size)
             except OSError:
                 size_bytes = 0
+            ext = path.suffix.lower()
+            inline_ok = ext in _READABLE_NOVEL_EXTS or kind in ("video", "image")
+            ext_only = not inline_ok
             result.append(
                 {
                     "index": idx,
@@ -2260,6 +2690,13 @@ class ComicLibrary:
                     "size_bytes": size_bytes,
                     "mime": _mime_for_media(path.name),
                     "rel_path": rel_path,
+                    "external_open_only": ext_only,
+                    "open_mode": "external_download" if ext_only else "inline",
+                    "open_hint": (
+                        "此格式不支持网页内直读，请下载后使用系统外部阅读器打开"
+                        if ext_only
+                        else ""
+                    ),
                 }
             )
         return result
@@ -2401,8 +2838,12 @@ class ComicLibrary:
         file_index: int = 0,
         max_chars: int = 200000,
         chapter_index: int = 0,
+        *,
+        offset: int = 0,
+        limit: Optional[int] = None,
+        encoding_override: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Read a `.txt`, `.md`, or `.epub` novel file with automatic encoding / chapter support."""
+        """Read a `.txt`, `.md`, or `.epub` novel file with segmented offset/limit, encoding preview, and chapter support."""
         if file_index < 0:
             return None
         rec = self.get_comic(comic_id)
@@ -2443,6 +2884,7 @@ class ComicLibrary:
                 "index": actual_index,
                 "file_index": actual_index,
                 "format": "epub",
+                "scripts_stripped": True,
             }
 
         try:
@@ -2453,14 +2895,18 @@ class ComicLibrary:
         if not target.is_file() or not _is_within_root(target, self.library_root, allow_equal=False):
             return None
 
+        eff_offset = max(0, int(offset or 0))
+        eff_limit = max(1, int(limit)) if (limit is not None and int(limit) > 0) else (
+            max(1, int(max_chars)) if max_chars and max_chars > 0 else 0
+        )
+
         try:
             size_bytes = int(target.stat().st_size)
-            limit_chars = max(1, int(max_chars)) if max_chars and max_chars > 0 else 0
             # Read bounded prefix for gigantic (>30MB) files while reading normal novels completely
             max_read_bytes = 30 * 1024 * 1024
             partial_read = False
-            if size_bytes > max_read_bytes and limit_chars > 0:
-                read_limit = min(size_bytes, max(limit_chars * 4 + 8192, 1024 * 1024))
+            if size_bytes > max_read_bytes and eff_limit > 0:
+                read_limit = min(size_bytes, max((eff_offset + eff_limit) * 4 + 8192, 1024 * 1024))
                 with target.open("rb") as f:
                     raw_bytes = f.read(read_limit)
                 partial_read = True
@@ -2469,15 +2915,30 @@ class ComicLibrary:
         except OSError:
             return None
 
-        decoded, encoding = _decode_novel_bytes(raw_bytes)
+        allowed_encodings = ("utf-8", "utf-8-sig", "gb18030", "gbk", "big5", "shift_jis", "utf-16")
+        req_enc = (encoding_override or "").strip().lower()
+        if req_enc in allowed_encodings:
+            try:
+                decoded = raw_bytes.decode(req_enc, errors="replace")
+                encoding = req_enc
+            except Exception:
+                decoded, encoding = _decode_novel_bytes(raw_bytes)
+        else:
+            decoded, encoding = _decode_novel_bytes(raw_bytes)
+
         normalized = decoded.replace("\r\n", "\n").replace("\r", "\n")
         total_chars = len(normalized)
-        truncated = partial_read
-        if limit_chars > 0 and len(normalized) > limit_chars:
-            text_out = normalized[:limit_chars]
-            truncated = True
+        start_pos = min(eff_offset, total_chars)
+        if eff_limit > 0:
+            end_pos = min(total_chars, start_pos + eff_limit)
+            text_out = normalized[start_pos:end_pos]
+            has_more = (end_pos < total_chars) or partial_read
+            truncated = (start_pos == 0 and has_more) or (end_pos < total_chars) or partial_read
         else:
-            text_out = normalized
+            end_pos = total_chars
+            text_out = normalized[start_pos:]
+            has_more = partial_read
+            truncated = partial_read
 
         return {
             "comic_id": rec.id,
@@ -2486,8 +2947,12 @@ class ComicLibrary:
             "rel_path": rel_path,
             "format": "text",
             "encoding": encoding,
+            "available_encodings": list(allowed_encodings),
             "size_bytes": size_bytes,
             "total_chars": total_chars,
+            "offset": start_pos,
+            "next_offset": end_pos,
+            "has_more": has_more,
             "returned_chars": len(text_out),
             "truncated": truncated,
             "text": text_out,

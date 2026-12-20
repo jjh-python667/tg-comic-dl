@@ -26,6 +26,7 @@ from src.parser import (
     ParsedLink,
     extract_links_from_text,
     parse_range_links,
+    inspect_links,
 )
 from src.tdl_engine import NotLoggedInError
 
@@ -47,6 +48,36 @@ def _wait_until(predicate, timeout: float = 2.0, step: float = 0.02) -> bool:
 
 
 class TestRangeLinkExpansion(unittest.TestCase):
+    def test_deep_links_and_preview_diagnostics(self) -> None:
+        batch = inspect_links(
+            "tg://resolve?domain=Public_Chan&post=41&thread=7&comment=5\n"
+            "tg://privatepost?channel=12345678&post=80 t.me/s/public_chan/41 t.me/public_chan/41?comment=5\n"
+            "tg://resolve?domain=somebot&start=1\n"
+            "t.me/example/5-500\n"
+            "https://nott.me/fake/8\nt.me/example/0\n"
+            "tg://resolve?domain=abc&post=1&post=2", batch_limit=500)
+        # Main post #41 and comment #5 under #41 remain distinct; duplicate comment #5 is counted in repeats
+        self.assertEqual(len(batch.links), 203)
+        self.assertEqual(batch.lines[:4], [1, 2, 2, 4])
+        self.assertEqual(batch.links[0].topic_id, 7)
+        self.assertEqual(batch.links[0].comment_id, 5)
+        self.assertEqual(batch.links[1].canonical_url, "https://t.me/c/12345678/80")
+        self.assertEqual((batch.repeats, batch.clipped, batch.invalid), (1, 1, 4))
+        self.assertEqual(batch.links[-1].post_id, 204)
+        with self.assertRaises(ValueError):
+            inspect_links("t.me/alpha/1-5", batch_limit=4)
+
+    def test_paste_registration_excludes_active_entries_under_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(JobManager, "_worker_loop"):
+            root = _make_fake_project(Path(tmp))
+            mgr = JobManager(root, ConfigStore(root))
+            args = {"skip_active": True}
+            mgr.enqueue_many(parse_range_links("t.me/demo/5"), args)
+            pending = mgr.enqueue_many(parse_range_links("t.me/DEMO/4-6"), args)
+            self.assertEqual([j.post_id for j in pending], [4, 6])
+            self.assertEqual(len(mgr.active_source_keys()), 3)
+            self.assertFalse(mgr.enqueue_many(parse_range_links("t.me/demo/4-6"), args))
+
     def test_public_ascending_and_reversed_ranges(self) -> None:
         asc = parse_range_links("https://t.me/comic_chan/100-105")
         self.assertEqual([x.post_id for x in asc], [100, 101, 102, 103, 104, 105])
@@ -88,21 +119,26 @@ class TestRangeLinkExpansion(unittest.TestCase):
         self.assertEqual(capped_rev[0].post_id, 1)
         self.assertEqual(capped_rev[-1].post_id, MAX_RANGE_EXPAND)
 
-        # Overlapping ranges + duplicate single post + Telegraph URL (not broken by hyphenated slug)
+        # Overlapping ranges + duplicate single post + distinct comment link + Telegraph URL
         mixed_text = """
         批量下载：https://t.me/comic_a/100-103
         重复范围 https://t.me/comic_a/102-105
-        单帖重复 https://t.me/comic_a/101?comment=777
+        单帖重复 https://t.me/comic_a/101?single
+        独立评论 https://t.me/comic_a/101?comment=777
         私有范围 https://t.me/c/987654/5-7
         外链漫画 https://telegra.ph/My-Comic-01-01
         非法范围 https://t.me/comic_a/0-5
         """
         links = extract_links_from_text(mixed_text)
-        tg_public = [x.post_id for x in links if not x.is_private and not x.is_telegraph]
+        tg_public_posts = [x.post_id for x in links if not x.is_private and not x.is_telegraph and not x.comment_id and not x.is_single]
+        tg_public_single = [x.post_id for x in links if x.is_single]
+        tg_public_comments = [(x.post_id, x.comment_id) for x in links if x.comment_id]
         tg_priv = [x.post_id for x in links if x.is_private]
         tgph = [x for x in links if x.is_telegraph]
 
-        self.assertEqual(tg_public, [100, 101, 102, 103, 104, 105])
+        self.assertEqual(tg_public_posts, [100, 101, 102, 103, 104, 105])
+        self.assertEqual(tg_public_single, [101])
+        self.assertEqual(tg_public_comments, [(101, 777)])
         self.assertEqual(tg_priv, [5, 6, 7])
         self.assertEqual(len(tgph), 1)
         self.assertEqual(tgph[0].canonical_url, "https://telegra.ph/My-Comic-01-01")
@@ -551,10 +587,10 @@ class TestClipboardWatcher(unittest.TestCase):
             self.assertEqual(st1["captured_count"], 2)
             self.assertEqual(len(st1["recent"]), 2)
 
-            # 3) Copying unrelated text then re-copying same link is deduplicated in-session
+            # 3) Copying unrelated text then re-copying the exact same post link is deduplicated in-session
             clip_box[0] = "普通文字没有链接"
             time.sleep(0.08)
-            clip_box[0] = "https://t.me/new_chan/101?comment=55"
+            clip_box[0] = "https://t.me/s/new_chan/101"
             time.sleep(0.10)
             self.assertEqual(len(captured), 2)
 

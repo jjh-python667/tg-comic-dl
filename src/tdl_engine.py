@@ -12,13 +12,14 @@ import threading
 import time
 import urllib.parse
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .categorizer import ClassificationResult, classify_comic, resolve_target_dir
 from .packager import (
     ComicMetadata,
+    _is_image_file,
     PackageResult,
     organize_and_package,
     download_workspace,
@@ -31,9 +32,11 @@ from .parser import (
     VIDEO_EXTS,
     CoverInfo,
     ParsedLink,
+    build_comment_jump_url,
     classify_media_message,
     extract_cover_info,
     exported_media_key,
+    extract_message_size_bytes,
     extract_telegraph_urls,
     filter_comment_messages,
     media_kind_allowed,
@@ -99,8 +102,17 @@ class QuotaGuard:
         self._lock = threading.Lock()
         self.current_bytes: int = 0
         self.current_files: int = 0
+        self.observed_floor_bytes: int = 0
+        self._reservations: Dict[int, Tuple[int, bool]] = {}
+        self._next_res_id: int = 1
         self.triggered: bool = False
         self.reason: str = ""
+        self.unknown_size_policy: str = "cancellable_chunk"  # "strict_block" | "cancellable_chunk"
+        self.tdl_overshoot_bound_bytes: int = 0
+        self.tdl_overshoot_observed_bytes: int = 0
+        self.tdl_overshoot_note: str = (
+            "tdl 子进程按 100ms 轮询采样停止，单文件极限超量受限于单文件体积与 100ms 带宽乘积"
+        )
 
     @classmethod
     def from_options(
@@ -120,6 +132,18 @@ class QuotaGuard:
             base_files=base_files,
             on_live_update=on_live_update,
         )
+
+    def set_unknown_size_policy(self, policy: str) -> None:
+        p = str(policy or "").strip().lower()
+        if p in ("strict_block", "cancellable_chunk"):
+            with self._lock:
+                self.unknown_size_policy = p
+
+    def record_tdl_overshoot(self, overshoot_bytes: int, bound_bytes: int = 0) -> None:
+        with self._lock:
+            self.tdl_overshoot_observed_bytes = max(self.tdl_overshoot_observed_bytes, max(0, int(overshoot_bytes or 0)))
+            if bound_bytes > 0:
+                self.tdl_overshoot_bound_bytes = max(self.tdl_overshoot_bound_bytes, int(bound_bytes))
 
     @property
     def max_bytes(self) -> int:
@@ -203,6 +227,189 @@ class QuotaGuard:
             self.triggered = True
             if not self.reason:
                 self.reason = reason
+
+    def reserve_slot(
+        self,
+        expected_bytes: int = 0,
+        *,
+        unknown_size: bool = False,
+        strict_unknown: bool = False,
+    ) -> Tuple[bool, str, int]:
+        """Atomically reserve one file slot (and known expected bytes) under lock so concurrent workers never oversubscribe."""
+        exp_b = max(0, int(expected_bytes or 0))
+        with self._lock:
+            if self.triggered:
+                return False, self.reason or "已达到自动停止上限", 0
+            if strict_unknown and unknown_size and self.max_bytes > 0 and self.enforce_live:
+                return False, "严格容量预算下存在未知体积文件，已暂停待用户确认。", 0
+            if not strict_unknown and self.unknown_size_policy == "strict_block" and unknown_size and self.max_bytes > 0 and self.enforce_live:
+                return False, "严格容量预算下存在未知体积文件，已暂停待用户确认。", 0
+            if self.enforce_live:
+                reserved_files = len(self._reservations)
+                reserved_bytes = sum(b for b, _ in self._reservations.values())
+                if self.max_download_files > 0:
+                    if (self.base_files + self.current_files + reserved_files + 1) > self.max_download_files:
+                        reason = f"已达到文件数上限（{self.base_files + self.current_files + reserved_files} 项 / 上限 {self.max_download_files} 项）"
+                        self.triggered = True
+                        self.reason = reason
+                        return False, reason, 0
+                if self.max_bytes > 0:
+                    used_b = self.base_bytes + max(self.current_bytes, self.observed_floor_bytes) + reserved_bytes
+                    if (used_b + exp_b) > self.max_bytes and (used_b >= self.max_bytes or exp_b > 0):
+                        used_gb = used_b / BYTES_PER_GB
+                        reason = f"已达到容量上限（已用/预留 {used_gb:.4f} GB / 上限 {self.max_download_gb:g} GB）"
+                        self.triggered = True
+                        self.reason = reason
+                        return False, reason, 0
+            rid = self._next_res_id
+            self._next_res_id += 1
+            self._reservations[rid] = (exp_b, bool(unknown_size))
+            return True, "", rid
+
+    def commit_slot(self, reservation_id: int, actual_bytes: int, *, saved_file: bool = True) -> None:
+        """Convert an in-flight reservation into consumed bytes/files (observed bytes never roll back)."""
+        act_b = max(0, int(actual_bytes or 0))
+        with self._lock:
+            self._reservations.pop(int(reservation_id), None)
+            self.current_bytes += act_b
+            if self.current_bytes > self.observed_floor_bytes:
+                self.observed_floor_bytes = self.current_bytes
+            if saved_file:
+                self.current_files += 1
+            if self._on_live_update:
+                try:
+                    self._on_live_update(self.current_bytes, self.current_files)
+                except Exception:
+                    pass
+
+    def release_slot(self, reservation_id: int, observed_bytes: int = 0) -> None:
+        """Release an unused slot on failure/cancel while preserving actually observed transferred bytes."""
+        obs_b = max(0, int(observed_bytes or 0))
+        with self._lock:
+            self._reservations.pop(int(reservation_id), None)
+            if obs_b > 0:
+                self.current_bytes += obs_b
+                if self.current_bytes > self.observed_floor_bytes:
+                    self.observed_floor_bytes = self.current_bytes
+            if self._on_live_update:
+                try:
+                    self._on_live_update(self.current_bytes, self.current_files)
+                except Exception:
+                    pass
+
+    def update_limits(
+        self,
+        *,
+        max_download_gb: Optional[float] = None,
+        max_download_files: Optional[int] = None,
+        quota_action: Optional[str] = None,
+    ) -> Optional[str]:
+        """Dynamically adjust limits on an active in-flight guard and immediately re-evaluate."""
+        with self._lock:
+            if max_download_gb is not None:
+                self.max_download_gb = max(0.0, float(max_download_gb or 0.0))
+            if max_download_files is not None:
+                self.max_download_files = max(0, int(max_download_files or 0))
+            if quota_action in ("stop_all", "finish_current"):
+                self.quota_action = quota_action
+            if not self.enforce_live:
+                return None
+            used_b = self.base_bytes + max(self.current_bytes, self.observed_floor_bytes)
+            used_f = self.base_files + self.current_files
+            reason = self.check_totals(used_b, used_f)
+            if reason:
+                self.triggered = True
+                self.reason = reason
+                return reason
+            return None
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Return transparent consumed / reserved / remaining budget metrics with explicit 1 GB = 1024^3 bytes unit."""
+        with self._lock:
+            reserved_bytes = sum(b for b, _ in self._reservations.values())
+            reserved_files = len(self._reservations)
+            unknown_pending = sum(1 for _, unk in self._reservations.values() if unk)
+            consumed_bytes = self.base_bytes + max(self.current_bytes, self.observed_floor_bytes)
+            consumed_files = self.base_files + self.current_files
+            rem_bytes = max(0, self.max_bytes - consumed_bytes - reserved_bytes) if self.max_bytes > 0 else None
+            rem_files = max(0, self.max_download_files - consumed_files - reserved_files) if self.max_download_files > 0 else None
+            return {
+                "used_bytes": consumed_bytes,
+                "consumed_bytes": consumed_bytes,
+                "in_flight_bytes": reserved_bytes,
+                "reserved_bytes": reserved_bytes,
+                "remaining_bytes": rem_bytes,
+                "used_files": consumed_files,
+                "consumed_files": consumed_files,
+                "in_flight_files": reserved_files,
+                "reserved_files": reserved_files,
+                "remaining_files": rem_files,
+                "unknown_size_count": unknown_pending,
+                "unknown_pending_count": unknown_pending,
+                "unknown_size_policy": self.unknown_size_policy,
+                "max_bytes": self.max_bytes,
+                "max_files": self.max_download_files,
+                "quota_scope": self.quota_scope,
+                "quota_action": self.quota_action,
+                "triggered": self.triggered,
+                "reason": self.reason,
+                "tdl_overshoot_bound": {
+                    "bound_bytes": self.tdl_overshoot_bound_bytes,
+                    "observed_bytes": self.tdl_overshoot_observed_bytes,
+                    "poll_interval_ms": int(min(0.1, WATCHER_POLL_INTERVAL) * 1000),
+                    "note": self.tdl_overshoot_note,
+                },
+                "unit_note": "1 GB = 1 GiB = 1024^3 bytes (1,073,741,824 B)",
+            }
+
+
+def check_disk_space_budget(
+    target_dir: Path,
+    *,
+    source_bytes: int,
+    make_cbz: bool = True,
+    make_pdf: bool = False,
+    keep_folder: bool = True,
+    safety_margin_bytes: int = 256 * 1024 * 1024,
+    free_bytes_override: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Separately estimate source, staging/packaging overhead, and safety margin against real target volume free space."""
+    src_b = max(0, int(source_bytes or 0))
+    cbz_b = int(src_b * 1.05) if make_cbz else 0
+    pdf_b = int(src_b * 1.35) if make_pdf else 0
+    staging_b = max(src_b, cbz_b, pdf_b)
+    final_keep_b = (src_b if keep_folder else 0) + cbz_b + pdf_b
+    peak_required = max(staging_b + final_keep_b, src_b + cbz_b + pdf_b) + max(0, int(safety_margin_bytes))
+
+    if free_bytes_override is not None:
+        free_b = max(0, int(free_bytes_override))
+    else:
+        probe = Path(target_dir)
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            free_b = int(shutil.disk_usage(probe).free)
+        except OSError:
+            free_b = 0
+
+    enough = free_b >= peak_required if free_b > 0 else True
+    can_originals_only = free_b >= (src_b + max(0, int(safety_margin_bytes))) if free_b > 0 else True
+    suggestions: List[str] = []
+    if not enough:
+        if can_originals_only and (make_cbz or make_pdf):
+            suggestions.append("改用「仅保留原件（关闭 CBZ/PDF 打包）」可省出打包临时空间")
+        suggestions.append("缩小勾选范围或清理目标磁盘后再继续")
+    return {
+        "ok": enough,
+        "free_bytes": free_b,
+        "source_bytes": src_b,
+        "cbz_overhead_bytes": cbz_b,
+        "pdf_overhead_bytes": pdf_b,
+        "safety_margin_bytes": max(0, int(safety_margin_bytes)),
+        "peak_required_bytes": peak_required,
+        "can_fit_originals_only": can_originals_only,
+        "suggestions": suggestions,
+    }
 
 
 class SpeedEtaTracker:
@@ -352,6 +559,13 @@ class DownloadOptions:
     max_download_files: int = 0
     quota_scope: str = "session"  # "session" | "per_job"
     quota_action: str = "stop_all"  # "stop_all" | "finish_current"
+    locked_manifest: Optional[Dict[str, Any]] = None
+    # The engine sees only the fetch list. Packaging also needs the complete ordered plan.
+    delivery_items: List[Dict[str, Any]] = field(default_factory=list)
+    reuse_paths: Dict[str, Path] = field(default_factory=dict)
+    scope: str = ""
+    manifest_hash: str = ""
+    unknown_size_policy: str = "cancellable_chunk"  # "strict_block" | "cancellable_chunk"
 
 
 @dataclass
@@ -377,6 +591,15 @@ class DownloadResult:
     quota_reason: str = ""
     saved_item_count: int = 0
     incomplete_reason: str = ""
+    downloaded_assets: List[Dict[str, Any]] = field(default_factory=list)
+    scope_used: str = ""
+    manifest_hash: str = ""
+    item_outcomes: List[Dict[str, Any]] = field(default_factory=list)
+    quota_stopped_page: int = 0
+    quota_remaining_items: int = 0
+    scope_verified: bool = True
+    comment_scan_status: str = "verified"
+    scan_diagnostics: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def folder_path(self) -> Optional[Path]:
@@ -528,6 +751,80 @@ def _infer_content_type(
     return "comic"
 
 
+def _stage_locked_items(
+    opts: DownloadOptions, pages: Path, covers: Optional[Path],
+    outcomes: Sequence[Dict[str, Any]], primary_chat_id: int,
+) -> Tuple[Optional[Path], Dict[Path, Tuple[str, int]], int, int]:
+    """Bind raw files to locked identities before validation can remove a missing page."""
+    images = {}
+    by_message: Dict[Tuple[bool, int], List[Dict[str, Any]]] = {}
+    by_filename = {o["filename"]: str(o["item_id"]) for o in outcomes if o.get("filename") and o.get("item_id")}
+    slots: Dict[Path, Tuple[str, int]] = {}
+    reused_bytes = 0
+    occupied: Set[int] = set()
+    cover_ids: Set[str] = set()
+    for pos, item in enumerate(opts.delivery_items, 1):
+        iid = str(item.get("item_id") or f"slot:{pos}")
+        is_cover = bool(item.get("is_cover"))
+        local = opts.reuse_paths.get(iid)
+        if local:
+            if is_cover and not covers:
+                covers = pages.parent / "raw_cover"
+                covers.mkdir(exist_ok=True)
+            name = f"reuse_{pos:08d}{local.suffix}"
+            if (item.get("kind") or "image") != "image":
+                name = f"{int(item.get('msg_id') or pos)}_{local.name}"
+            dest = (covers if is_cover else pages) / name
+            # The packager may move staged files. Never move a file from a previous book.
+            shutil.copyfile(local, dest)
+            reused_bytes += dest.stat().st_size
+        if (item.get("kind") or "image") != "image":
+            continue
+        # Cover records all have logical slot zero. Order them independently by manifest position.
+        slot = pos if is_cover else int(item.get("slot_index") or item.get("logical_slot_index") or pos)
+        if iid in images or (not is_cover and (slot < 1 or slot in occupied)):
+            raise ValueError("锁定清单包含重复或无效的页位")
+        if is_cover:
+            cover_ids.add(iid)
+        else:
+            occupied.add(slot)
+        images[iid] = (iid, slot)
+        if local:
+            slots[dest] = images[iid]
+        else:
+            by_message.setdefault((is_cover, int(item.get("msg_id") or 0)), []).append(item)
+
+    if not images:
+        return covers, slots, 0, reused_bytes
+    for root, is_cover in ((pages, False), (covers, True)):
+        if not root:
+            continue
+        for path in root.rglob("*"):
+            if path in slots or not path.is_file() or not _is_image_file(path):
+                continue
+            iid = by_filename.get(path.name, "")
+            match = re.match(r"^(?:src(-?\d+)_)?(\d+)(?:_|\.|$)", path.name)
+            if not iid and match and not outcomes:
+                cid, mid = match.groups()
+                candidates = by_message.get((is_cover, int(mid)), [])
+                if not candidates and not is_cover:
+                    # Cover-only retries arrive in the engine's main-message directory.
+                    candidates = by_message.get((True, int(mid)), [])
+                if cid or (len(candidates) > 1 and primary_chat_id):
+                    candidates = [it for it in candidates if str(it.get("source_chat_id")) == str(cid or primary_chat_id)]
+                if len(candidates) == 1:
+                    iid = str(candidates[0].get("item_id") or "")
+            if iid in images:
+                if iid in cover_ids and not is_cover:
+                    covers = covers or pages.parent / "raw_cover"
+                    covers.mkdir(exist_ok=True)
+                    path = path.rename(covers / path.name)
+                slots[path] = images[iid]
+    if len({v[0] for v in slots.values()}) != len(slots):
+        raise ValueError("同一锁定页位匹配到多个下载文件")
+    return covers, slots, len(images), reused_bytes
+
+
 def classify_and_package_comic(
     *,
     project_root: Path,
@@ -547,9 +844,14 @@ def classify_and_package_comic(
     quota_stopped: bool = False,
     quota_reason: str = "",
     image_checks: Optional[ImageChecks] = None,
+    image_outcomes: Sequence[Dict[str, Any]] = (),
+    primary_chat_id: int = 0,
 ) -> DownloadResult:
     """Run categorizer, resolve library target folder, build ComicMetadata, and package."""
     pdf_as_novel = opts.media_mode == "novel"
+    raw_cover_dir, slots, expected_images, reused_bytes = _stage_locked_items(
+        opts, raw_comments_dir, raw_cover_dir, image_outcomes, primary_chat_id,
+    )
     c_img, c_vid, c_nov, c_arc, c_bytes = _count_raw_media(raw_comments_dir, pdf_as_novel=pdf_as_novel)
     cov_img, cov_vid, cov_nov, cov_arc, cov_bytes = _count_raw_media(raw_cover_dir)
     estimated_videos = c_vid + cov_vid
@@ -638,7 +940,9 @@ def classify_and_package_comic(
         keep_folder=opts.keep_folder,
         log=log,
         metadata=metadata,
-        dedup_images=opts.dedup_images,
+        dedup_images=opts.dedup_images and not slots,
+        image_slots=slots,
+        expected_images=expected_images,
         include_comic_info=True,
         validate_images=True,
         image_checks=image_checks,
@@ -696,7 +1000,8 @@ def classify_and_package_comic(
     )
     saved_item_count = pkg.cover_count + pkg.image_count + eff_video_count + eff_novel_count + extra_attach
     pkg_total_bytes = int(getattr(pkg, "total_bytes", 0) or 0)
-    downloaded_bytes = raw_total_bytes if raw_total_bytes > 0 else pkg_total_bytes
+    downloaded_bytes = max(0, (raw_total_bytes or pkg_total_bytes) - reused_bytes)
+    saved_item_count = max(0, saved_item_count - len(opts.reuse_paths))
     content_type = _infer_content_type(
         image_count=pkg.image_count,
         video_count=eff_video_count,
@@ -716,8 +1021,8 @@ def classify_and_package_comic(
         channel=channel or link.chat,
         classification=classification,
         source_kind=source_kind,
-        expected_pages=expected_pages,
-        downloaded_pages=downloaded_pages or saved_item_count or pkg.image_count,
+        expected_pages=expected_images or expected_pages,
+        downloaded_pages=len(pkg.image_members) if expected_images else (downloaded_pages or saved_item_count or pkg.image_count),
         engine_used=engine_used,
         target_parent_dir=target_parent_dir,
         video_count=eff_video_count,
@@ -745,12 +1050,22 @@ def get_tdl_data_dir() -> Path:
     return Path.home() / ".tdl" / "data"
 
 
-# The default Bolt database is also created by unauthenticated commands.
+# The default Bolt database is also created by unauthenticated commands (e.g., 65,536-byte empty Bolt DB).
 # File metadata only invalidates a previous live result, never proves login.
 _session_lock = threading.Lock()
 _probe_lock = threading.Lock()
-_session_cache = None
+_session_cache: Optional[Tuple[Optional[Tuple[Path, int, int]], str, float, str, str, int]] = None
 _probe_pending = False
+_probe_generation = 0
+
+
+def invalidate_tdl_session_cache() -> int:
+    """Invalidate cached tdl login state and bump generation so stale in-flight probes cannot overwrite newer state."""
+    global _session_cache, _probe_generation
+    with _session_lock:
+        _probe_generation += 1
+        _session_cache = None
+        return _probe_generation
 
 
 def _tdl_storage_stamp() -> Optional[Tuple[Path, int, int]]:
@@ -766,54 +1081,95 @@ def _tdl_storage_stamp() -> Optional[Tuple[Path, int, int]]:
     return None
 
 
-def _remember_session(proxy: str, state: str) -> None:
+def _remember_session(proxy: str, state: str, *, detail: str = "", generation: Optional[int] = None) -> bool:
+    """Persist probe state only if generation matches current (discards stale probe responses!)."""
     global _session_cache
-    ttl = {"logged_in": 300, "logged_out": 120, "unknown": 30}[state]
+    ttl_map = {
+        "logged_in": 300,
+        "logged_out": 120,
+        "no_session": 60,
+        "proxy_timeout": 20,
+        "unknown": 30,
+    }
+    ttl = ttl_map.get(state, 30)
     with _session_lock:
-        _session_cache = (_tdl_storage_stamp(), normalize_proxy_url(proxy), time.monotonic() + ttl, state)
+        if generation is not None and generation != _probe_generation:
+            return False
+        _session_cache = (
+            _tdl_storage_stamp(),
+            normalize_proxy_url(proxy),
+            time.monotonic() + ttl,
+            state,
+            detail,
+            _probe_generation,
+        )
+        return True
+
+
+def _cached_session_entry(proxy: str) -> Optional[Tuple[str, str]]:
+    stamp = _tdl_storage_stamp()
+    if stamp is None:
+        return "logged_out", "本地未检测到 tdl 会话文件（no_session），请先扫码登录。"
+    with _session_lock:
+        if _session_cache:
+            saved, route, expiry, state, detail, _gen = _session_cache
+            if saved == stamp and route == normalize_proxy_url(proxy) and time.monotonic() < expiry:
+                return state, detail
+    return None
 
 
 def _cached_session(proxy: str) -> Optional[str]:
-    stamp = _tdl_storage_stamp()
-    if stamp is None:
-        return "logged_out"
+    entry = _cached_session_entry(proxy)
+    return entry[0] if entry else None
+
+
+def tdl_login_status_detail(project_root: Path, proxy: str) -> Tuple[str, str]:
+    """Return `(state, detail)` without blocking HTTP or probing once per tab.
+
+    States (T10):
+      - missing: tdl.exe binary not found
+      - no_session: no ~/.tdl/data/default file yet
+      - checking: session file exists (even 65,536-byte empty Bolt DB) and live probe is coalesced in background
+      - logged_out: live probe explicitly rejected credentials
+      - proxy_timeout: live probe timed out or proxy/network failed
+      - unknown: live probe returned non-auth error
+      - logged_in: live probe succeeded (code == 0)
+    """
+    global _probe_pending, _probe_generation
+    try:
+        find_tdl_binary(project_root)
+    except TdlError as exc:
+        return "missing", str(exc)
+    entry = _cached_session_entry(proxy)
+    if entry:
+        return entry
+
+    norm_proxy = normalize_proxy_url(proxy)
     with _session_lock:
-        if _session_cache:
-            saved, route, expiry, state = _session_cache
-            if saved == stamp and route == normalize_proxy_url(proxy) and time.monotonic() < expiry:
-                return state
-    return None
+        if not _probe_pending:
+            _probe_pending = True
+            gen = _probe_generation
+
+            def check() -> None:
+                global _probe_pending
+                try:
+                    if not _cached_session(norm_proxy):
+                        verify_tdl_session(project_root, norm_proxy, expected_generation=gen)
+                finally:
+                    with _session_lock:
+                        _probe_pending = False
+
+            threading.Thread(target=check, daemon=True).start()
+    return "checking", "正在验证 tdl 会话（未完成前不判定为已登录）..."
 
 
 def tdl_login_state(project_root: Path, proxy: str) -> str:
     """Serve status polls without blocking HTTP or probing once per tab."""
-    global _probe_pending
-    try:
-        find_tdl_binary(project_root)
-    except TdlError:
-        return "missing"
-    state = _cached_session(proxy)
-    if state:
-        return state
-
-    def check() -> None:
-        global _probe_pending
-        try:
-            if not _cached_session(proxy):
-                verify_tdl_session(project_root, proxy)
-        finally:
-            with _session_lock:
-                _probe_pending = False
-
-    with _session_lock:
-        if not _probe_pending:
-            _probe_pending = True
-            threading.Thread(target=check, daemon=True).start()
-    return "checking"
+    return tdl_login_status_detail(project_root, proxy)[0]
 
 
 def is_tdl_probably_logged_in(project_root: Optional[Path] = None, proxy: Optional[str] = None) -> bool:
-    """Synchronous compatibility helper. Only a successful tdl command proves login."""
+    """Synchronous compatibility helper. Only a successful tdl command proves login (65,536B empty DB never proves login)."""
     if proxy is None:
         with _session_lock:
             proxy = _session_cache[1] if _session_cache else ""
@@ -825,7 +1181,8 @@ def is_tdl_probably_logged_in(project_root: Optional[Path] = None, proxy: Option
 
 def require_tdl_session(proxy: str) -> None:
     # On a cold cache the actual export/list command is itself the live check.
-    if _cached_session(proxy) == "logged_out":
+    st = _cached_session(proxy)
+    if st in ("logged_out", "no_session"):
         raise NotLoggedInError("尚未登录 Telegram，请先点击「扫码登录 Telegram」。")
 
 
@@ -848,8 +1205,8 @@ def launch_tdl_login_terminal(project_root: Path, proxy: str, mode: str = "qr") 
 def _is_auth_error(output: str) -> bool:
     low = output.lower()
     return any(err in low for err in (
-        "not logged in", "auth_key_unregistered", "login first", "unauthorized",
-        "session_revoked", "session_expired", "auth_key_invalid",
+        "not logged in", "auth_key_unregistered", "auth key unregistered", "login first", "unauthorized",
+        "session_revoked", "session_expired", "auth_key_invalid", "run tdl login",
     ))
 
 
@@ -1248,6 +1605,54 @@ def _build_tdl_dl_args(
     return args
 
 
+def _build_tdl_url_dl_args(
+    urls: Sequence[str],
+    out_dir: Path,
+    *,
+    threads: int,
+    limit: int,
+    pool_size: int = 8,
+    delay_ms: int = 150,
+    skip_same: bool = True,
+    restart: bool = False,
+    use_takeout: bool = False,
+) -> List[str]:
+    """Build `tdl dl -u ...` args for comment-jump URL penetration (never passes `--group`)."""
+    args: List[str] = ["dl"]
+    for u in urls:
+        args.extend(["-u", str(u)])
+    args.extend(
+        [
+            "-d",
+            str(out_dir),
+            "--template",
+            "{{ .MessageID }}_{{ filenamify .FileName }}",
+            "--rewrite-ext",
+        ]
+    )
+    if skip_same:
+        args.append("--skip-same")
+    if restart:
+        args.append("--restart")
+    args.extend(
+        [
+            "-t",
+            str(max(1, min(16, int(threads)))),
+            "-l",
+            str(max(1, min(16, int(limit)))),
+            "--pool",
+            str(max(1, min(32, int(pool_size)))),
+            "--reconnect-timeout",
+            "2m",
+        ]
+    )
+    if delay_ms > 0:
+        args.extend(["--delay", f"{int(delay_ms)}ms"])
+    if use_takeout:
+        args.append("--takeout")
+    return args
+
+
 def _cancellable_sleep(seconds: float, cancel_event: Optional[threading.Event]) -> None:
     if seconds <= 0:
         return
@@ -1264,27 +1669,54 @@ def _cancellable_sleep(seconds: float, cancel_event: Optional[threading.Event]) 
         cancel_event.wait(min(0.2, remaining))
 
 
-def verify_tdl_session(project_root: Path, proxy: str) -> Tuple[bool, str]:
-    """Force a bounded live check, including after interactive login."""
+def verify_tdl_session(
+    project_root: Path,
+    proxy: str,
+    *,
+    force: bool = False,
+    expected_generation: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Force a bounded live check, distinguishing missing / no_session / logged_out / proxy_timeout / logged_in."""
+    if force:
+        expected_generation = invalidate_tdl_session_cache()
     with _probe_lock:
-        if _tdl_storage_stamp() is None:
-            return False, "尚未登录（本地未检测到 tdl 登录凭证）"
+        if expected_generation is None:
+            with _session_lock:
+                expected_generation = _probe_generation
         try:
             tdl = find_tdl_binary(project_root)
-            with tempfile.TemporaryDirectory(prefix="tdl_check_") as tmp:
+        except TdlError as exc:
+            return False, str(exc)
+        if _tdl_storage_stamp() is None:
+            _remember_session(proxy, "logged_out", detail="尚未登录（本地未检测到 tdl 会话文件）", generation=expected_generation)
+            return False, "尚未登录（本地未检测到 tdl 登录凭证）"
+        try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="tdl_check_"))
+            try:
                 code, out = _run_tdl(
                     tdl, ["chat", "ls", "-f", "false"], proxy=proxy,
-                    cwd=Path(tmp), echo_output=False, timeout=15,
+                    cwd=tmp_dir, echo_output=False, timeout=15,
                 )
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            low_out = (out or "").lower()
             if code == 0:
                 state, msg = "logged_in", "已登录且可正常连接 Telegram"
+            elif _is_auth_error(out):
+                state, msg = "logged_out", "tdl 会话未登录或已失效，请重新扫码登录。"
+            elif any(tok in low_out for tok in ("timeout", "timed out", "deadline", "i/o timeout")):
+                state, msg = "proxy_timeout", f"代理或网络连接超时，暂无法核验登录态：{out[:180]}"
             else:
                 state, msg = "unknown", f"连接检查失败：{out[:200]}"
         except NotLoggedInError as exc:
             state, msg = "logged_out", str(exc)
         except Exception as exc:
-            state, msg = "unknown", f"检查失败：{exc}"
-        _remember_session(proxy, state)
+            exc_low = str(exc).lower()
+            if "timeout" in exc_low or "超时" in exc_low:
+                state, msg = "proxy_timeout", f"代理连接超时：{exc}"
+            else:
+                state, msg = "unknown", f"检查失败：{exc}"
+        _remember_session(proxy, state, detail=msg, generation=expected_generation)
         return state == "logged_in", msg
 
 def _sync_peer_cache(
@@ -1586,8 +2018,11 @@ def download_comic_with_tdl(
     eff_guard: Optional[QuotaGuard] = quota_guard
     if eff_guard is None and (opts.max_download_gb > 0 or opts.max_download_files > 0):
         eff_guard = QuotaGuard.from_options(opts)
+    if eff_guard is not None and getattr(opts, "unknown_size_policy", ""):
+        eff_guard.set_unknown_size_policy(opts.unknown_size_policy)
 
     is_saved_direct = _is_saved_direct_link(link)
+    locked_manifest = opts.locked_manifest if isinstance(opts.locked_manifest, dict) else None
 
     work_dir = download_workspace(opts.output_dir)
     try:
@@ -1611,8 +2046,142 @@ def download_comic_with_tdl(
         telegraph_urls: List[str] = []
         last_err_out = ""
         fallback_title = f"saved_{link.post_id}" if is_saved_direct else f"{link.chat}_{link.post_id}"
+        used_anchor_id: int = int(link.post_id)
+        locked_cover_ids: Optional[List[int]] = None
+        locked_items_by_mid: Dict[int, Dict[str, Any]] = {}
+        locked_extra_chat_batches: List[Tuple[int, List[Dict[str, Any]]]] = []
+        locked_explicit_tgph: bool = False
+        scope_used = str(opts.scope or "")
+        manifest_hash_used = str(opts.manifest_hash or "")
 
-        if is_saved_direct:
+        if locked_manifest is not None:
+            # Safety Guard #7: Execute strictly against user-confirmed immutable manifest snapshot!
+            locked_items = [x for x in (locked_manifest.get("items") or []) if isinstance(x, dict)]
+            if not locked_items:
+                raise TdlError("锁定清单为空，未执行下载。")
+            scope_used = str(locked_manifest.get("scope") or scope_used or "custom_files")
+            manifest_hash_used = str(locked_manifest.get("manifest_hash") or manifest_hash_used)
+            used_anchor_id = int(locked_manifest.get("anchor_post_id") or link.post_id)
+            src_cid = int(locked_manifest.get("source_chat_id") or 0)
+            disc_cid = int(locked_manifest.get("discussion_chat_id") or 0)
+            raw_title = (
+                opts.custom_title.strip()
+                or str(locked_manifest.get("title") or "").strip()
+                or fallback_title
+            )
+            cover_info = CoverInfo(
+                title=raw_title,
+                reply_anchor_ids=[used_anchor_id],
+                cover_media_ids=[],
+                chat_id=src_cid or None,
+                caption=str(locked_manifest.get("caption") or ""),
+                channel_title=str(locked_manifest.get("channel_title") or link.chat),
+            )
+            locked_comment = [x for x in locked_items if str(x.get("origin") or "") == "comment" and int(x.get("msg_id") or 0) > 0]
+            locked_main = [x for x in locked_items if str(x.get("origin") or "") == "main_post" and int(x.get("msg_id") or 0) > 0]
+            locked_tgph = [str(x.get("url") or "").strip() for x in locked_items if str(x.get("origin") or "") == "telegraph" and str(x.get("url") or "").strip()]
+            telegraph_urls = list(dict.fromkeys(locked_tgph))
+            locked_explicit_tgph = bool(telegraph_urls)
+
+            on_progress(f"按锁定清单准备下载（共 {len(locked_items)} 项，清单校验 {manifest_hash_used[:8]}）", 20)
+            log(
+                f"[清单锁定] 严格执行已确认快照 #{manifest_hash_used[:8]}："
+                f"主帖 {len(locked_main)} 项 / 评论区 {len(locked_comment)} 项 / 外链 {len(telegraph_urls)} 个"
+                "（不会自动抓取新增评论）"
+            )
+
+            # T06: Separate true main-post covers (image only when comment payload exists) from main-post videos/novels/archives!
+            locked_main_covers = [
+                x for x in locked_main
+                if str(x.get("kind") or "image") == "image" and (bool(x.get("is_cover")) or bool(locked_comment))
+            ]
+            locked_main_non_covers = [x for x in locked_main if x not in locked_main_covers]
+
+            if locked_comment:
+                # Group comments by their actual source_chat_id so cross-group same-msg-id items never collide!
+                by_src_chat: Dict[int, List[Dict[str, Any]]] = {}
+                for it in locked_comment:
+                    cid_it = int(it.get("source_chat_id") or disc_cid or src_cid or 0)
+                    by_src_chat.setdefault(cid_it, []).append(it)
+                ordered_chats = sorted(by_src_chat.keys(), key=lambda c: (0 if c == disc_cid else 1, c))
+                primary_cid = ordered_chats[0]
+                download_chat_id = primary_cid
+                for idx_c, cid_grp in enumerate(ordered_chats):
+                    grp_entries: List[Dict[str, Any]] = []
+                    for it in sorted(by_src_chat[cid_grp], key=lambda x: int(x["msg_id"])):
+                        mid = int(it["msg_id"])
+                        fname = str(it.get("filename") or f"item_{mid}.jpg")
+                        entry_m = {"id": mid, "type": "message", "file": fname}
+                        grp_entries.append(entry_m)
+                        locked_items_by_mid[mid] = it
+                        active_raw_by_id[mid] = {
+                            "id": mid,
+                            "file": fname,
+                            "raw": {"Media": {"Document": {"Size": int(it.get("size_bytes") or 0)}}},
+                        }
+                        k = str(it.get("kind") or "image")
+                        if k == "video":
+                            batch_video_count += 1
+                        elif k == "novel":
+                            batch_novel_count += 1
+                        elif k == "archive":
+                            batch_archive_count += 1
+                        else:
+                            batch_image_count += 1
+                    if idx_c == 0:
+                        download_messages.extend(grp_entries)
+                    else:
+                        locked_extra_chat_batches.append((cid_grp, grp_entries))
+                # T06: Main-post non-image payloads (MP4/PDF/EPUB/TXT) MUST ALSO be dispatched as their own batch!
+                if locked_main_non_covers and src_cid:
+                    mp_entries: List[Dict[str, Any]] = []
+                    for it in sorted(locked_main_non_covers, key=lambda x: int(x["msg_id"])):
+                        mid = int(it["msg_id"])
+                        fname = str(it.get("filename") or f"item_{mid}.bin")
+                        mp_entries.append({"id": mid, "type": "message", "file": fname})
+                        locked_items_by_mid[mid] = it
+                        k = str(it.get("kind") or "other")
+                        if k == "video":
+                            batch_video_count += 1
+                        elif k == "novel":
+                            batch_novel_count += 1
+                        elif k == "archive":
+                            batch_archive_count += 1
+                    locked_extra_chat_batches.append((src_cid, mp_entries))
+                locked_cover_ids = [int(x["msg_id"]) for x in locked_main_covers]
+                cover_info.cover_media_ids = list(locked_cover_ids)
+                for it in locked_main_covers:
+                    locked_items_by_mid[int(it["msg_id"])] = it
+            elif locked_main:
+                use_main_post_payload = True
+                download_chat_id = src_cid or int(locked_main[0].get("source_chat_id") or 0)
+                locked_cover_ids = []
+                for it in sorted(locked_main, key=lambda x: int(x["msg_id"])):
+                    mid = int(it["msg_id"])
+                    fname = str(it.get("filename") or f"item_{mid}.jpg")
+                    download_messages.append({"id": mid, "type": "message", "file": fname})
+                    locked_items_by_mid[mid] = it
+                    active_raw_by_id[mid] = {
+                        "id": mid,
+                        "file": fname,
+                        "raw": {"Media": {"Document": {"Size": int(it.get("size_bytes") or 0)}}},
+                    }
+                    k = str(it.get("kind") or "image")
+                    if k == "video":
+                        batch_video_count += 1
+                    elif k == "novel":
+                        batch_novel_count += 1
+                    elif k == "archive":
+                        batch_archive_count += 1
+                    else:
+                        batch_image_count += 1
+            else:
+                locked_cover_ids = []
+
+            if download_messages and not download_chat_id:
+                raise TdlError("锁定清单缺少会话 ID，请重新在线解析后再下载。")
+
+        elif is_saved_direct:
             on_progress("读取收藏夹 (Saved Messages) 媒体信息", 10)
             log(f"开始处理收藏夹直存媒体：tg://saved/{link.post_id} (消息ID={link.post_id}, 媒体模式={opts.media_mode})")
 
@@ -1879,6 +2448,7 @@ def download_comic_with_tdl(
                 if len(current.kept_messages) > len(filtered.kept_messages) or not filtered.total_exported:
                     filtered = current
                     comments_raw_by_id = by_id
+                    used_anchor_id = int(anchor_id)
 
                 if ((len(filtered.kept_messages) >= 3 and
                      filtered.total_exported >= (cover_info.expected_replies or 0))
@@ -1929,7 +2499,42 @@ def download_comic_with_tdl(
             batch_archive_count = filtered.archive_count
             active_raw_by_id = comments_raw_by_id
 
-            if (main_post_msgs and cover_info.chat_id and not telegraph_urls
+            # Safety Guard #3: When user copied a specific `?comment=X` link, restrict strictly to that comment (or its album if requested)
+            if link.comment_id and opts.scope not in ("all_comments", "post_and_comments", "by_sender"):
+                target_cid = int(link.comment_id)
+                target_raw = comments_raw_by_id.get(target_cid)
+                wanted_cids: Set[int] = {target_cid}
+                if opts.scope == "message_album" and isinstance(target_raw, dict):
+                    t_gid = _ci_get(target_raw.get("raw") or {}, "GroupedID", "grouped_id", default=0) or 0
+                    if t_gid:
+                        wanted_cids = {
+                            int(mid)
+                            for mid, mobj in comments_raw_by_id.items()
+                            if (_ci_get(mobj.get("raw") or {}, "GroupedID", "grouped_id", default=0) == t_gid)
+                        }
+                scoped_msgs = [m for m in download_messages if int(m["id"]) in wanted_cids]
+                if not scoped_msgs and isinstance(target_raw, dict):
+                    kind_c = classify_media_message(target_raw)
+                    if kind_c in ("image", "video", "novel", "archive"):
+                        scoped_msgs = [
+                            {
+                                "id": target_cid,
+                                "type": target_raw.get("type") or "message",
+                                "file": str(target_raw.get("file") or f"comment_{target_cid}.jpg"),
+                            }
+                        ]
+                download_messages = scoped_msgs
+                batch_image_count, batch_video_count, batch_novel_count, batch_archive_count = (
+                    _count_minimal_msg_kinds(download_messages)
+                )
+                scope_used = opts.scope or "single_comment"
+                log(
+                    f"[精准评论范围] 链接指定评论 #{target_cid}，已严格限定为 {len(download_messages)} 项（不擅自扩大整帖评论区）。"
+                )
+                if not download_messages and not telegraph_urls:
+                    raise TdlError(f"未在评论区找到指定评论 #{target_cid} 的可下载媒体。")
+
+            if (not link.comment_id and main_post_msgs and cover_info.chat_id and not telegraph_urls
                     and len(download_messages) <= 2 and len(download_messages) == batch_image_count):
                 use_main_post_payload = True
                 download_chat_id = cover_info.chat_id
@@ -2068,15 +2673,48 @@ def download_comic_with_tdl(
                 pool_size: int,
                 delay_ms: int,
                 batch_stage_prefix: str,
+                target_chat_id: Optional[int] = None,
+                dest_dir: Optional[Path] = None,
             ) -> Tuple[int, str]:
                 nonlocal eff_takeout, quota_stopped, quota_reason
+                eff_chat_id = int(target_chat_id) if target_chat_id is not None else download_chat_id
+                eff_dest_dir = dest_dir if dest_dir is not None else raw_comments_dir
+
+                # T09: Reserve slots via QuotaGuard BEFORE launching tdl subprocess!
+                batch_reservations: List[int] = []
+                allowed_msgs: List[Dict[str, Any]] = []
+                if eff_guard is not None and eff_guard.enforce_live:
+                    strict_unk = eff_guard.unknown_size_policy == "strict_block"
+                    for bm in batch_msgs:
+                        bmid = int(bm["id"])
+                        est_sz = _extract_raw_doc_size(active_raw_by_id.get(bmid))
+                        ok_r, r_reason, rid = eff_guard.reserve_slot(
+                            est_sz,
+                            unknown_size=(est_sz <= 0),
+                            strict_unknown=strict_unk,
+                        )
+                        if not ok_r:
+                            quota_stopped = True
+                            quota_reason = r_reason
+                            if not quota_stop_out:
+                                quota_stop_out.append(r_reason)
+                            break
+                        batch_reservations.append(rid)
+                        allowed_msgs.append(bm)
+                    if not allowed_msgs:
+                        for rid in batch_reservations:
+                            eff_guard.release_slot(rid, 0)
+                        return 0, "[quota_stopped]"
+                    batch_msgs = allowed_msgs
+
+                pre_bytes, pre_files = _measure_live_dir(eff_dest_dir)
                 batch_json_path.write_text(
-                    json.dumps({"id": download_chat_id, "messages": batch_msgs}, ensure_ascii=False),
+                    json.dumps({"id": eff_chat_id, "messages": batch_msgs}, ensure_ascii=False),
                     encoding="utf-8",
                 )
                 dl_args = _build_tdl_dl_args(
                     batch_json_path,
-                    raw_comments_dir,
+                    eff_dest_dir,
                     threads=threads,
                     limit=limit,
                     pool_size=pool_size,
@@ -2085,25 +2723,46 @@ def download_comic_with_tdl(
                     restart=True,
                     use_takeout=eff_takeout,
                 )
-                b_code, b_out = _run_tdl_dl_with_watcher(
-                    tdl,
-                    dl_args,
-                    raw_comments_dir=raw_comments_dir,
-                    expected_total=expected_total,
-                    proxy=opts.proxy,
-                    cwd=work_dir,
-                    log=log,
-                    on_progress=on_progress,
-                    on_page_progress=on_page_progress,
-                    cancel_event=cancel_event,
-                    stage_prefix=batch_stage_prefix,
-                    unit_label=unit_label,
-                    on_quota_tick=_live_quota_tick if (eff_guard is not None or on_quota_tick is not None) else None,
-                    quota_stop_out=quota_stop_out,
-                    on_speed_tick=on_speed_tick,
-                    speed_tracker=speed_tracker,
-                    expected_total_bytes=expected_total_bytes, byte_limited=byte_limited,
-                )
+                try:
+                    b_code, b_out = _run_tdl_dl_with_watcher(
+                        tdl,
+                        dl_args,
+                        raw_comments_dir=eff_dest_dir,
+                        expected_total=expected_total,
+                        proxy=opts.proxy,
+                        cwd=work_dir,
+                        log=log,
+                        on_progress=on_progress,
+                        on_page_progress=on_page_progress,
+                        cancel_event=cancel_event,
+                        stage_prefix=batch_stage_prefix,
+                        unit_label=unit_label,
+                        on_quota_tick=_live_quota_tick if (eff_guard is not None or on_quota_tick is not None) else None,
+                        quota_stop_out=quota_stop_out,
+                        on_speed_tick=on_speed_tick,
+                        speed_tracker=speed_tracker,
+                        expected_total_bytes=expected_total_bytes, byte_limited=byte_limited,
+                    )
+                finally:
+                    if eff_guard is not None and batch_reservations:
+                        post_bytes, post_files = _measure_live_dir(eff_dest_dir)
+                        delta_b = max(0, post_bytes - pre_bytes)
+                        delta_f = max(0, post_files - pre_files)
+                        # Measure any sampling overshoot when byte_limited
+                        if eff_guard.max_bytes > 0 and (eff_guard.base_bytes + post_bytes) > eff_guard.max_bytes:
+                            overshoot = (eff_guard.base_bytes + post_bytes) - eff_guard.max_bytes
+                            eff_guard.record_tdl_overshoot(overshoot, bound_bytes=max(overshoot, 1024 * 1024))
+                        # Reconcile reservations without double-counting current_bytes (tick already observed live_bytes)
+                        with eff_guard._lock:
+                            for rid in batch_reservations:
+                                eff_guard._reservations.pop(rid, None)
+                            if post_bytes > eff_guard.current_bytes:
+                                eff_guard.current_bytes = post_bytes
+                            if eff_guard.current_bytes > eff_guard.observed_floor_bytes:
+                                eff_guard.observed_floor_bytes = eff_guard.current_bytes
+                            if post_files > eff_guard.current_files:
+                                eff_guard.current_files = post_files
+                            _ = delta_b, delta_f
 
                 if quota_stop_out:
                     quota_stopped = True
@@ -2151,6 +2810,82 @@ def download_comic_with_tdl(
                         return b_code, b_out
 
                 if b_code != 0 and _is_private_discussion_error(b_out):
+                    # Tier-2 Penetration: When `tdl dl -f` hits CHANNEL_PRIVATE on an unjoined private discussion group
+                    # ("申请加入群组"), try `tdl dl -u https://t.me/<chat>/<anchor>?comment=<mid>` in bounded batches so tdl
+                    # resolves through Telegram's official channel comment-jump (`messages.GetDiscussionMessage`)!
+                    can_try_comment_jump = (
+                        not is_saved_direct
+                        and not use_main_post_payload
+                        and used_anchor_id > 0
+                        and bool(link.chat)
+                        and bool(batch_msgs)
+                    )
+                    if can_try_comment_jump:
+                        log(
+                            "检测到未加入的私密讨论组（申请加入群组），"
+                            f"正在尝试纯 tdl 跨越式评论跳转直链（共 {len(batch_msgs)} 项，按锁定编号分批）..."
+                        )
+                        jump_ok = True
+                        jump_out = ""
+                        chunk_size = 20
+                        for idx in range(0, len(batch_msgs), chunk_size):
+                            if quota_stop_out or (cancel_event and cancel_event.is_set()):
+                                break
+                            chunk = batch_msgs[idx : idx + chunk_size]
+                            jump_urls = [
+                                build_comment_jump_url(
+                                    link.chat,
+                                    used_anchor_id,
+                                    int(m["id"]),
+                                    is_private=link.is_private,
+                                )
+                                for m in chunk
+                            ]
+                            url_args = _build_tdl_url_dl_args(
+                                jump_urls,
+                                raw_comments_dir,
+                                threads=threads,
+                                limit=min(limit, 3),
+                                pool_size=pool_size,
+                                delay_ms=max(delay_ms, 150),
+                                skip_same=True,
+                                restart=False,
+                                use_takeout=False,
+                            )
+                            j_code, j_out = _run_tdl_dl_with_watcher(
+                                tdl,
+                                url_args,
+                                raw_comments_dir=raw_comments_dir,
+                                expected_total=expected_total,
+                                proxy=opts.proxy,
+                                cwd=work_dir,
+                                log=log,
+                                on_progress=on_progress,
+                                on_page_progress=on_page_progress,
+                                cancel_event=cancel_event,
+                                stage_prefix="评论跳转直链下载",
+                                unit_label=unit_label,
+                                on_quota_tick=_live_quota_tick if (eff_guard is not None or on_quota_tick is not None) else None,
+                                quota_stop_out=quota_stop_out,
+                                on_speed_tick=on_speed_tick,
+                                speed_tracker=speed_tracker,
+                                expected_total_bytes=expected_total_bytes,
+                                byte_limited=byte_limited,
+                            )
+                            jump_out = j_out
+                            if quota_stop_out:
+                                quota_stopped = True
+                                quota_reason = quota_stop_out[0]
+                                return 0, "[quota_stopped]"
+                            if j_code != 0 and _is_private_discussion_error(j_out):
+                                jump_ok = False
+                                break
+                        if jump_ok:
+                            landed_ids, _, _ = _clean_and_collect_downloaded_ids(raw_comments_dir)
+                            if landed_ids:
+                                log(f"跨越式评论跳转直链成功落盘 {len(landed_ids)} 项！")
+                                return 0, jump_out
+
                     raise PrivateDiscussionError(
                         "评论区已成功读取到列表，但该频道的关联讨论组是「未加入的私密审核群」，"
                         "tdl 无法直接从该群拉取文件。\n"
@@ -2213,6 +2948,33 @@ def download_comic_with_tdl(
                     delay_ms=opts.delay_ms,
                     batch_stage_prefix=stage_prefix,
                 )
+
+            # T06: Dispatch any extra locked source_chat_id batches (cross-group same-msg-id or main-post MP4/novel/archive)
+            if locked_extra_chat_batches and not quota_stopped and not (cancel_event and cancel_event.is_set()):
+                for extra_idx, (extra_cid, extra_msgs) in enumerate(locked_extra_chat_batches, 1):
+                    if quota_stopped or (cancel_event and cancel_event.is_set()):
+                        break
+                    extra_dir = work_dir / f"raw_extra_{extra_idx}"
+                    extra_dir.mkdir(parents=True, exist_ok=True)
+                    _run_batch(
+                        work_dir / f"extra_batch_{extra_idx}.json",
+                        extra_msgs,
+                        threads=max(1, min(4, opts.threads)),
+                        limit=batch_limit,
+                        pool_size=opts.pool_size,
+                        delay_ms=opts.delay_ms,
+                        batch_stage_prefix="正在下载跨来源锁定媒体",
+                        target_chat_id=extra_cid,
+                        dest_dir=extra_dir,
+                    )
+                    for ef in sorted(extra_dir.iterdir()):
+                        if ef.is_file():
+                            # Disambiguate message IDs across chats even if filenames differ.
+                            needs_prefix = (raw_comments_dir / ef.name).exists() or (
+                                bool(opts.delivery_items) and _is_image_file(ef)
+                            )
+                            dest_name = f"src{extra_cid}_{ef.name}" if needs_prefix else ef.name
+                            ef.replace(raw_comments_dir / dest_name)
 
             if not quota_stopped and dl_code != 0:
                 # Even if exit code was non-zero due to partial failures, inspect landed files before giving up!
@@ -2331,14 +3093,19 @@ def download_comic_with_tdl(
             if eff_guard is not None:
                 eff_guard.mark_triggered(truncated_reason)
 
-        # Step 3B: Telegraph comic download when comment media is absent or sparse (< 3) and Telegraph links exist
+        # Step 3B: Telegraph comic download — T06: NEVER swallow explicitly locked Telegraph URLs when >= 3 local images exist!
         should_fetch_telegraph = (
             not quota_stopped
-            and not use_main_post_payload
             and bool(telegraph_urls)
             and (
-                (is_saved_direct and not valid_comment_files)
-                or (not is_saved_direct and (not valid_comment_files or len(valid_comment_files) < 3))
+                locked_explicit_tgph
+                or (
+                    not use_main_post_payload
+                    and (
+                        (is_saved_direct and not valid_comment_files)
+                        or (not is_saved_direct and (not valid_comment_files or len(valid_comment_files) < 3))
+                    )
+                )
             )
         )
         if should_fetch_telegraph:
@@ -2413,10 +3180,16 @@ def download_comic_with_tdl(
 
         # Optional: download cover photo(s) from the channel post itself (skip for Saved Messages or if quota already triggered!)
         raw_cover_dir: Optional[Path] = None
-        cover_ids = [] if is_saved_direct else cover_info.cover_media_ids
+        if locked_cover_ids is not None:
+            cover_ids = list(locked_cover_ids)
+        elif link.comment_id and opts.scope not in ("post_and_comments",):
+            cover_ids = []
+        else:
+            cover_ids = [] if is_saved_direct else cover_info.cover_media_ids
         if eff_guard and eff_guard.enforce_live:
             cover_ids = cover_ids[:eff_guard.remaining_files()]
-        if not quota_stopped and opts.include_cover and cover_ids and cover_info.chat_id:
+        want_cover = bool(locked_cover_ids) if locked_cover_ids is not None else bool(opts.include_cover)
+        if not quota_stopped and want_cover and cover_ids and cover_info.chat_id:
             on_progress("下载开头封面图", 84)
             raw_cover_dir = work_dir / "raw_cover"
             raw_cover_dir.mkdir(parents=True, exist_ok=True)
@@ -2490,6 +3263,7 @@ def download_comic_with_tdl(
             source_kind=source_kind,
             engine_used="tdl",
             image_checks=image_checks,
+            primary_chat_id=download_chat_id,
             expected_pages=expected_total or len(valid_comment_files),
             downloaded_pages=len(valid_comment_files),
             author_hint=telegraph_author_hint,
@@ -2497,7 +3271,56 @@ def download_comic_with_tdl(
             quota_stopped=quota_stopped,
             quota_reason=quota_reason,
         )
-        if (not quota_stopped and source_kind == "telegram" and filtered.image_count
+        # Build file-level asset ledger entries for all landed items
+        landed_assets: List[Dict[str, Any]] = []
+        for mid in sorted(downloaded_ids):
+            locked_it = locked_items_by_mid.get(mid)
+            raw_m = active_raw_by_id.get(mid)
+            if locked_it:
+                mkey_str = str(locked_it.get("media_key") or "")
+                sz_val = int(locked_it.get("size_bytes") or 0)
+                fname_val = str(locked_it.get("filename") or "")
+                orig_val = str(locked_it.get("origin") or ("main_post" if use_main_post_payload else "comment"))
+                src_cid_val = str(locked_it.get("source_chat_id") or download_chat_id or "")
+            else:
+                mk_t = exported_media_key(raw_m) if isinstance(raw_m, dict) else None
+                mkey_str = f"{mk_t[0]}:{mk_t[1]}" if mk_t else ""
+                sz_val = extract_message_size_bytes(raw_m)[0] if isinstance(raw_m, dict) else 0
+                fname_val = str(raw_m.get("file") or "") if isinstance(raw_m, dict) else ""
+                orig_val = "main_post" if (use_main_post_payload or is_saved_direct) else "comment"
+                src_cid_val = str(download_chat_id or "")
+            landed_assets.append(
+                {
+                    "chat_key": link.chat,
+                    "source_chat_id": src_cid_val,
+                    "post_id": int(used_anchor_id or link.post_id),
+                    "msg_id": int(mid),
+                    "origin": orig_val,
+                    "media_key": mkey_str,
+                    "file_size": sz_val,
+                    "filename": fname_val,
+                }
+            )
+        result.downloaded_assets = landed_assets
+        result.scope_used = scope_used
+        result.manifest_hash = manifest_hash_used
+        if locked_manifest is not None:
+            result.scope_verified = bool(locked_manifest.get("scope_verified", True))
+            result.comment_scan_status = str(locked_manifest.get("comment_scan_status") or ("verified" if result.scope_verified else "unverified"))
+            result.scan_diagnostics = dict(locked_manifest.get("scan_diagnostics") or {})
+            if (
+                not result.scope_verified
+                and not locked_manifest.get("confirm_main_only")
+                and not result.incomplete_reason
+            ):
+                result.incomplete_reason = str(
+                    locked_manifest.get("unverified_headline")
+                    or "评论区未核实，不得标记整本完成，请重试评论或明确确认仅存主帖。"
+                )
+        if quota_stopped:
+            result.quota_stopped_page = max(1, len(valid_comment_files) + 1)
+            result.quota_remaining_items = max(0, expected_total - len(valid_comment_files))
+        if (locked_manifest is None and not link.comment_id and not quota_stopped and source_kind == "telegram" and filtered.image_count
                 and not result.incomplete_reason
                 and (cover_info.expected_replies or 0) > filtered.total_exported):
             result.incomplete_reason = "评论区导出数量不足，可能有遗漏，请核对正文并重试。"

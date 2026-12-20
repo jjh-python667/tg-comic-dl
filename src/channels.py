@@ -19,10 +19,13 @@ from .parser import (
     extract_inline_button_urls,
     extract_inline_button_urls_from_messages,
     extract_links_from_text,
+    extract_message_size_bytes,
+    extract_stripped_thumb_data_url,
     extract_telegraph_urls_from_messages,
     parse_telegram_link,
     parse_telegraph_link,
 )
+from .smart_rules import parse_chapter_info
 from .tdl_engine import NotLoggedInError, TdlError, strip_ansi
 
 
@@ -555,26 +558,22 @@ def _lookup_library_match(
 
 
 def _estimate_group_size_bytes(g_msgs: Sequence[Dict[str, Any]]) -> int:
-    """Sum `Document.Size` across messages in a post group when present in `--raw` JSON."""
+    """Sum exact Document.Size and Photo.Sizes bytes across messages in a post group."""
     total = 0
     for m in g_msgs:
-        raw = m.get("raw")
-        if not isinstance(raw, dict):
-            continue
-        media = _get_ci(raw, "Media", "media")
-        if not isinstance(media, dict):
-            continue
-        doc = _get_ci(media, "Document", "document")
-        if not isinstance(doc, dict):
-            continue
-        raw_size = _get_ci(doc, "Size", "size", default=0)
-        try:
-            sz = int(raw_size or 0)
-        except (TypeError, ValueError):
-            sz = 0
-        if sz > 0:
+        sz, known = extract_message_size_bytes(m)
+        if known and sz > 0:
             total += sz
     return total
+
+
+def _extract_group_cover_thumb(g_msgs: Sequence[Dict[str, Any]]) -> str:
+    """Extract the first available embedded stripped JPEG thumbnail data URL for a post group."""
+    for m in g_msgs:
+        data_url = extract_stripped_thumb_data_url(m)
+        if data_url:
+            return data_url
+    return ""
 
 
 def _matches_media_filter(
@@ -621,6 +620,90 @@ def _matches_keyword(
     return all(tok in haystack for tok in kw.split())
 
 
+def _extract_group_resolution(g_msgs: Sequence[Dict[str, Any]], caption: str) -> Tuple[int, int]:
+    """Extract max `(width, height)` from media attributes or caption hints (e.g. 1080p/4K)."""
+    best_w = 0
+    best_h = 0
+    for m in g_msgs:
+        raw = m.get("raw") if isinstance(m.get("raw"), dict) else {}
+        media = _get_ci(raw, "Media", "media")
+        if isinstance(media, dict):
+            doc = _get_ci(media, "Document", "document")
+            if isinstance(doc, dict):
+                attrs = _get_ci(doc, "Attributes", "attributes", default=[])
+                if isinstance(attrs, list):
+                    for a in attrs:
+                        if isinstance(a, dict):
+                            w = int(_get_ci(a, "W", "w", "Width", "width", default=0) or 0)
+                            h = int(_get_ci(a, "H", "h", "Height", "height", default=0) or 0)
+                            if w * h > best_w * best_h:
+                                best_w, best_h = w, h
+            photo = _get_ci(media, "Photo", "photo")
+            if isinstance(photo, dict):
+                sizes = _get_ci(photo, "Sizes", "sizes", default=[])
+                if isinstance(sizes, list):
+                    for sz in sizes:
+                        if isinstance(sz, dict):
+                            w = int(_get_ci(sz, "W", "w", "Width", "width", default=0) or 0)
+                            h = int(_get_ci(sz, "H", "h", "Height", "height", default=0) or 0)
+                            if w * h > best_w * best_h:
+                                best_w, best_h = w, h
+    if best_h == 0 and caption:
+        low = caption.lower()
+        if "4k" in low or "2160p" in low:
+            best_w, best_h = 3840, 2160
+        elif "2k" in low or "1440p" in low:
+            best_w, best_h = 2560, 1440
+        elif "1080p" in low:
+            best_w, best_h = 1920, 1080
+        elif "720p" in low:
+            best_w, best_h = 1280, 720
+    return best_w, best_h
+
+
+def _matches_size_filter(
+    est_size_bytes: int,
+    size_filter: str = "",
+    min_size_mb: Optional[float] = None,
+    max_size_mb: Optional[float] = None,
+) -> bool:
+    sf = (size_filter or "").strip().lower()
+    mb = est_size_bytes / (1024 * 1024) if est_size_bytes > 0 else 0.0
+    if sf in ("small", "lt10", "<10mb"):
+        if est_size_bytes > 0 and mb >= 10.0:
+            return False
+    elif sf in ("medium", "10_100", "10-100mb"):
+        if est_size_bytes <= 0 or mb < 10.0 or mb > 100.0:
+            return False
+    elif sf in ("large", "gt100", ">100mb"):
+        if est_size_bytes <= 0 or mb < 100.0:
+            return False
+    if min_size_mb is not None and min_size_mb > 0:
+        if est_size_bytes <= 0 or mb < float(min_size_mb):
+            return False
+    if max_size_mb is not None and max_size_mb > 0:
+        if est_size_bytes > 0 and mb > float(max_size_mb):
+            return False
+    return True
+
+
+def _matches_resolution_filter(width: int, height: int, min_resolution: str, caption: str) -> bool:
+    req = (min_resolution or "").strip().lower()
+    if not req or req in ("all", "any"):
+        return True
+    thresholds = {"720p": 720, "1080p": 1080, "2k": 1440, "1440p": 1440, "4k": 2160, "2160p": 2160}
+    target_h = thresholds.get(req)
+    if target_h is None:
+        m = re.search(r"(\d{3,4})", req)
+        target_h = int(m.group(1)) if m else 0
+    if target_h <= 0:
+        return True
+    eff_dim = max(height, width if height == 0 else min(width, height))
+    if height > 0:
+        return height >= target_h or width >= int(target_h * 1.6)
+    return req in (caption or "").lower()
+
+
 def _extract_channel_posts_all(
     export_data: Dict[str, Any],
     chat: str,
@@ -632,6 +715,12 @@ def _extract_channel_posts_all(
     before_id: Optional[int] = None,
     min_id: Optional[int] = None,
     max_id: Optional[int] = None,
+    date_from_ts: Optional[int] = None,
+    date_to_ts: Optional[int] = None,
+    size_filter: str = "",
+    min_size_mb: Optional[float] = None,
+    max_size_mb: Optional[float] = None,
+    min_resolution: str = "",
 ) -> List[Dict[str, Any]]:
     raw_messages = export_data.get("messages") or []
     export_chat_id = _normalize_numeric_chat_id(export_data.get("id"))
@@ -686,6 +775,15 @@ def _extract_channel_posts_all(
             continue
         if not _matches_keyword(keyword, title, caption, g_msgs, telegraph_urls, inline_button_urls):
             continue
+        if date_from_ts is not None and date_val > 0 and date_val < int(date_from_ts):
+            continue
+        if date_to_ts is not None and date_val > 0 and date_val > int(date_to_ts):
+            continue
+        if not _matches_size_filter(est_size_bytes, size_filter=size_filter, min_size_mb=min_size_mb, max_size_mb=max_size_mb):
+            continue
+        res_w, res_h = _extract_group_resolution(g_msgs, f"{title} {caption}")
+        if not _matches_resolution_filter(res_w, res_h, min_resolution, f"{title} {caption}"):
+            continue
 
         url = (
             f"https://t.me/c/{clean_chat}/{anchor_id}"
@@ -697,12 +795,19 @@ def _extract_channel_posts_all(
         chat_candidates = [clean_chat]
         if export_chat_id and export_chat_id != clean_chat:
             chat_candidates.append(export_chat_id)
+        cover_thumb = _extract_group_cover_thumb(g_msgs)
+        first_media_mid = int(g_msgs[0]["id"]) if g_msgs else anchor_id
+        hd_thumb_url = (
+            f"/api/thumbs/telegram?chat={clean_chat}&msg_id={first_media_mid}"
+            f"&origin=main_post&anchor={anchor_id}&private={1 if is_private else 0}"
+        )
         posts.append(
             {
                 "post_id": anchor_id,
                 "_sources": _source_keys(chat_candidates, all_ids, telegraph_urls),
                 "url": url,
                 "title": title,
+                "caption": caption[:300],
                 "date": date_val,
                 "reply_count": reply_count,
                 "has_comments": has_comments,
@@ -711,6 +816,11 @@ def _extract_channel_posts_all(
                 "telegraph_urls": telegraph_urls,
                 "inline_button_urls": inline_button_urls,
                 "estimated_size_bytes": est_size_bytes,
+                "resolution_width": res_w,
+                "resolution_height": res_h,
+                "cover_thumb_url": cover_thumb,
+                "hd_thumb_url": hd_thumb_url,
+                "chapter_info": parse_chapter_info(title).to_dict(),
             }
         )
 
@@ -761,6 +871,12 @@ def fetch_channel_posts(
     min_id: Optional[int] = None,
     max_id: Optional[int] = None,
     since_days: Optional[int] = None,
+    date_from: Any = None,
+    date_to: Any = None,
+    size_filter: str = "",
+    min_size_mb: Optional[float] = None,
+    max_size_mb: Optional[float] = None,
+    min_resolution: str = "",
 ) -> Dict[str, Any]:
     """Fetch logical posts from a Telegram channel with pagination (`before_id`), time/ID range, and filters."""
     tdl_engine.require_tdl_session(proxy)
@@ -769,12 +885,25 @@ def fetch_channel_posts(
     eff_limit = max(1, min(200, int(limit or 30)))
     eff_keyword = (keyword or "").strip()
     eff_media_filter = (media_filter or "all").strip().lower() or "all"
+    eff_size_filter = (size_filter or "").strip().lower()
+    eff_min_res = (min_resolution or "").strip()
+    ts_from = _parse_date_ts(date_from, end_of_day=False) if date_from not in (None, "") else None
+    ts_to = _parse_date_ts(date_to, end_of_day=True) if date_to not in (None, "") else None
 
     eff_before = int(before_id) if before_id is not None else None
     eff_min = int(min_id) if min_id is not None else None
     eff_max = int(max_id) if max_id is not None else None
     eff_since_days = int(since_days) if (since_days is not None and int(since_days) > 0) else None
-    has_filters = bool(eff_keyword) or eff_media_filter != "all"
+    has_filters = bool(
+        eff_keyword
+        or eff_media_filter != "all"
+        or eff_size_filter
+        or min_size_mb
+        or max_size_mb
+        or eff_min_res
+        or ts_from is not None
+        or ts_to is not None
+    )
 
     scan_mode = "last"
     fetch_count = min(max(eff_limit * 6, 150), 300) if (has_filters or eff_min is not None) else min(eff_limit * 4, 300)
@@ -806,6 +935,14 @@ def fetch_channel_posts(
             }
         scan_mode = "id"
         range_flags = ["-T", "id", "-i", f"{window_lower},{upper}"]
+    elif ts_from is not None or ts_to is not None:
+        now_ts = int(time.time())
+        lo_ts = ts_from if ts_from is not None else max(0, (ts_to or now_ts) - 30 * 86400)
+        hi_ts = ts_to if ts_to is not None else now_ts
+        if lo_ts > hi_ts:
+            lo_ts, hi_ts = hi_ts, lo_ts
+        scan_mode = "time"
+        range_flags = ["-T", "time", "-i", f"{lo_ts},{hi_ts}"]
     elif eff_since_days is not None:
         now_ts = int(time.time())
         start_ts = max(0, now_ts - eff_since_days * 86400)
@@ -881,6 +1018,12 @@ def fetch_channel_posts(
             before_id=eff_before,
             min_id=eff_min,
             max_id=eff_max,
+            date_from_ts=ts_from,
+            date_to_ts=ts_to,
+            size_filter=eff_size_filter,
+            min_size_mb=min_size_mb,
+            max_size_mb=max_size_mb,
+            min_resolution=eff_min_res,
         )
         posts = all_posts[:eff_limit]
 
@@ -912,12 +1055,175 @@ def fetch_channel_posts(
         else:
             has_more = (oldest_post_id > eff_floor) and (len(raw_ids) >= fetch_count)
 
+        scope_parts = [f"频道 {norm_chat}", f"扫描模式 {scan_mode}", f"原始消息 {len(raw_ids)} 条", f"命中 {len(posts)} 帖"]
+        if eff_keyword:
+            scope_parts.append(f"关键词「{eff_keyword}」")
+        if eff_media_filter != "all":
+            scope_parts.append(f"类型={eff_media_filter}")
+        if eff_size_filter or min_size_mb or max_size_mb:
+            hi_mb = max_size_mb if max_size_mb is not None else "∞"
+            size_lbl = eff_size_filter or f"{min_size_mb or 0}~{hi_mb}MB"
+            scope_parts.append(f"体积筛选={size_lbl}")
+        if eff_min_res:
+            scope_parts.append(f"最低分辨率={eff_min_res}")
+        if eff_since_days:
+            scope_parts.append(f"最近 {eff_since_days} 天")
+        elif ts_from or ts_to:
+            scope_parts.append("自定义日期区间")
+
         return {
             "chat": norm_chat,
             "is_private": is_private,
             "posts": posts,
             "oldest_post_id": oldest_post_id,
             "has_more": has_more,
+            "searched_scope": {
+                "chat": norm_chat,
+                "scan_mode": scan_mode,
+                "scanned_raw_count": len(raw_ids),
+                "matched_count": len(all_posts),
+                "returned_count": len(posts),
+                "has_more": has_more,
+                "filters": {
+                    "keyword": eff_keyword,
+                    "media_filter": eff_media_filter,
+                    "size_filter": eff_size_filter,
+                    "min_size_mb": min_size_mb,
+                    "max_size_mb": max_size_mb,
+                    "min_resolution": eff_min_res,
+                    "since_days": eff_since_days,
+                    "date_from": date_from,
+                    "date_to": date_to,
+                },
+                "summary": " · ".join(scope_parts),
+            },
+        }
+
+
+def _parse_date_ts(raw: Any, *, end_of_day: bool = False) -> Optional[int]:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(raw)
+    s = str(raw).strip()
+    if s.isdigit():
+        return int(s)
+    import datetime as _dt
+
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = _dt.datetime.strptime(s, fmt)
+            if fmt in ("%Y-%m-%d", "%Y/%m/%d") and end_of_day:
+                dt = dt.replace(hour=23, minute=59, second=59)
+            return int(dt.timestamp())
+        except ValueError:
+            continue
+    return None
+
+
+def fetch_channel_range(
+    project_root: Path,
+    chat: str,
+    *,
+    mode: str = "id",
+    start_id: Optional[int] = None,
+    end_id: Optional[int] = None,
+    start_date: Any = None,
+    end_date: Any = None,
+    anchor_id: Optional[int] = None,
+    direction: str = "before",
+    count: int = 30,
+    media_filter: str = "all",
+    keyword: str = "",
+    proxy: str = "",
+    library: Optional[ComicLibrary] = None,
+) -> Dict[str, Any]:
+    """Visual Range Downloader backend supporting ID ranges, date ranges, and anchor-offset ranges."""
+    tdl_engine.require_tdl_session(proxy)
+    norm_chat, is_private = normalize_chat_input(chat)
+    eff_mode = (mode or "id").strip().lower()
+    eff_count = max(1, min(200, int(count or 30)))
+
+    min_id_filter: Optional[int] = None
+    max_id_filter: Optional[int] = None
+    range_desc = ""
+
+    if eff_mode == "date":
+        ts_start = _parse_date_ts(start_date, end_of_day=False)
+        ts_end = _parse_date_ts(end_date, end_of_day=True) or int(time.time())
+        if ts_start is None:
+            raise ValueError("请选择起始日期（格式如 2026-12-01）。")
+        if ts_start > ts_end:
+            ts_start, ts_end = ts_end, ts_start
+        range_flags = ["-T", "time", "-i", f"{ts_start},{ts_end}"]
+        range_desc = f"日期范围 {start_date} ~ {end_date or '今天'}"
+    elif eff_mode == "anchor":
+        if not anchor_id or int(anchor_id) <= 0:
+            raise ValueError("请指定锚点消息编号。")
+        aid = int(anchor_id)
+        dir_norm = (direction or "before").strip().lower()
+        span = min(eff_count * 4, 400)
+        if dir_norm == "after":
+            lo, hi = aid, aid + span
+            range_desc = f"从 #{aid} 向后 {eff_count} 帖"
+        elif dir_norm == "around":
+            half = max(5, span // 2)
+            lo, hi = max(1, aid - half), aid + half
+            range_desc = f"以 #{aid} 为中心前后 {eff_count} 帖"
+        else:
+            lo, hi = max(1, aid - span), aid
+            range_desc = f"从 #{aid} 向前 {eff_count} 帖"
+        min_id_filter, max_id_filter = lo, hi
+        range_flags = ["-T", "id", "-i", f"{lo},{hi}"]
+    else:
+        if not start_id or not end_id:
+            raise ValueError("请填写起止消息编号。")
+        lo = max(1, min(int(start_id), int(end_id)))
+        hi = max(int(start_id), int(end_id))
+        if (hi - lo + 1) > 400:
+            hi = lo + 399
+        min_id_filter, max_id_filter = lo, hi
+        range_flags = ["-T", "id", "-i", f"{lo},{hi}"]
+        range_desc = f"消息编号 #{lo} ~ #{hi}"
+
+    tdl = tdl_engine.find_tdl_binary(Path(project_root))
+    with tempfile.TemporaryDirectory(prefix="tdl_range_") as tmp:
+        work_dir = Path(tmp)
+        out_json = work_dir / "range_posts.json"
+        export_args = [
+            "chat", "export", "-c", norm_chat, *range_flags,
+            "--all", "--with-content", "--raw", "-o", str(out_json),
+        ]
+        code, out = tdl_engine._run_tdl(tdl, export_args, proxy=proxy, cwd=work_dir, echo_output=False)
+        if code != 0 and is_private and tdl_engine._is_peer_resolve_error(out):
+            tdl_engine._sync_peer_cache(tdl, proxy, work_dir, lambda _s: None, None)
+            code, out = tdl_engine._run_tdl(tdl, export_args, proxy=proxy, cwd=work_dir, echo_output=False)
+        if code != 0:
+            raise TdlError(f"读取频道范围失败：{out[-300:] or f'退出码 {code}'}")
+
+        data = tdl_engine._load_json(out_json)
+        posts = _extract_channel_posts_all(
+            data,
+            norm_chat,
+            is_private=is_private,
+            library=library,
+            keyword=keyword,
+            media_filter=media_filter,
+            min_id=min_id_filter,
+            max_id=max_id_filter,
+        )
+        if eff_mode == "anchor":
+            posts = posts[:eff_count]
+        else:
+            posts = posts[:200]
+
+        return {
+            "chat": norm_chat,
+            "is_private": is_private,
+            "mode": eff_mode,
+            "range_desc": range_desc,
+            "total": len(posts),
+            "posts": posts,
         }
 
 
@@ -996,6 +1302,21 @@ def _extract_forwarded_channel_link(g_msgs: Sequence[Dict[str, Any]]) -> Optiona
     return None
 
 
+def _detect_untraceable_forward(g_msgs: Sequence[Dict[str, Any]]) -> Tuple[bool, str]:
+    """Detect forwarded messages whose original channel/post cannot be traced (e.g. hidden sender or private chat)."""
+    for m in g_msgs:
+        raw = m.get("raw")
+        if not isinstance(raw, dict):
+            continue
+        fwd = _get_ci(raw, "FwdFrom", "fwd_from")
+        if isinstance(fwd, dict):
+            from_name = str(_get_ci(fwd, "FromName", "from_name", default="") or "").strip()
+            if from_name:
+                return True, f"转发自隐藏来源「{from_name}」，无法追溯原帖或评论区，仅可处理收藏夹内原件"
+            return True, "转发记录缺少原频道或原消息编号，无法追溯原帖评论区，仅可处理收藏夹内原件"
+    return False, ""
+
+
 def extract_saved_messages(
     export_data: Dict[str, Any],
     *,
@@ -1026,8 +1347,10 @@ def extract_saved_messages(
         inline_button_urls = extract_inline_button_urls_from_messages(g_msgs)
         _kinds, media_summary, media_count = _summarize_group_media(g_msgs, telegraph_urls)
         est_size_bytes = _estimate_group_size_bytes(g_msgs)
+        cover_thumb = _extract_group_cover_thumb(g_msgs)
 
         fwd_link = _extract_forwarded_channel_link(g_msgs)
+        untraceable_fwd, untraceable_fwd_reason = (False, "") if fwd_link is not None else _detect_untraceable_forward(g_msgs)
         text_links = _extract_links_from_group(g_msgs)
 
         emitted_for_group = False
@@ -1046,15 +1369,28 @@ def extract_saved_messages(
                 items.append(
                     {
                         "_sources": _source_keys([fwd_link.chat], [fwd_link.post_id]),
+                        "saved_msg_id": anchor_id,
                         "url": fwd_link.canonical_url,
                         "title": title,
                         "date": date_val,
                         "source_note": "转发自频道（将自动抓取原帖评论区）",
+                        "forward_source": {
+                            "chat": fwd_link.chat,
+                            "post_id": fwd_link.post_id,
+                            "url": fwd_link.canonical_url,
+                            "is_private": bool(fwd_link.is_private),
+                        },
+                        "cannot_trace_source": False,
+                        "untraceable_reason": "",
+                        "origin_accessible": True,
+                        "has_local_copy": media_count > 0,
                         "media_summary": media_summary,
                         "is_direct_saved": False,
                         "actionable": True,
                         "estimated_size_bytes": est_size_bytes,
                         "inline_button_urls": inline_button_urls,
+                        "cover_thumb_url": cover_thumb,
+                        "item_category": "forwarded_post",
                     }
                 )
             emitted_for_group = True
@@ -1084,15 +1420,23 @@ def extract_saved_messages(
             items.append(
                 {
                     "_sources": _source_keys([ln.chat], [ln.post_id]),
+                    "saved_msg_id": anchor_id,
                     "url": ln.canonical_url,
                     "title": title,
                     "date": date_val,
                     "source_note": note,
+                    "forward_source": None,
+                    "cannot_trace_source": False,
+                    "untraceable_reason": "",
+                    "origin_accessible": True,
+                    "has_local_copy": bool(ln.is_saved_direct or media_count > 0),
                     "media_summary": media_summary if media_count > 0 else ("Telegraph" if ln.is_telegraph else "链接"),
                     "is_direct_saved": bool(ln.is_saved_direct),
                     "actionable": True,
                     "estimated_size_bytes": est_size_bytes,
                     "inline_button_urls": inline_button_urls,
+                    "cover_thumb_url": cover_thumb,
+                    "item_category": "link",
                 }
             )
             emitted_for_group = True
@@ -1106,18 +1450,27 @@ def extract_saved_messages(
                 fallback_t = _fallback_title_from_group(g_msgs, (), f"收藏夹媒体 #{anchor_id}")
                 title = _pick_display_title(caption, fallback_t)
                 all_group_ids = [int(m["id"]) for m in g_msgs]
+                reason = untraceable_fwd_reason or "收藏夹直存媒体无原帖出处（仅可下载收藏夹内原件，无法抓取原帖评论区）"
                 items.append(
                     {
                         "_sources": _source_keys(["saved"], all_group_ids),
+                        "saved_msg_id": anchor_id,
                         "url": saved_url,
                         "title": title,
                         "date": date_val,
-                        "source_note": "收藏夹直存媒体（可直接下载原文件）",
+                        "source_note": reason if untraceable_fwd else "收藏夹直存媒体（可直接下载原文件）",
+                        "forward_source": None,
+                        "cannot_trace_source": True,
+                        "untraceable_reason": reason,
+                        "origin_accessible": False,
+                        "has_local_copy": True,
                         "media_summary": media_summary,
                         "is_direct_saved": True,
                         "actionable": True,
                         "estimated_size_bytes": est_size_bytes,
                         "inline_button_urls": inline_button_urls,
+                        "cover_thumb_url": cover_thumb,
+                        "item_category": "origin_inaccessible_with_local_copy" if untraceable_fwd else "direct_media",
                     }
                 )
 

@@ -255,6 +255,9 @@ class PackageResult:
     novel_count: int = 0
     total_bytes: int = 0
     media_files: List[Path] = field(default_factory=list)
+    # Locked item ID -> actual published member. Never infer missing pages from a directory position.
+    image_members: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    additional_images: List[Tuple[str, str]] = field(default_factory=list)
 
 
 def _extract_sort_key(path: Path) -> Tuple[int, int, str]:
@@ -628,8 +631,9 @@ def _build_cbz(
     comic_info_xml: Optional[bytes] = None,
     base_dir: Optional[Path] = None,
 ) -> Path:
+    """Build CBZ in a unique same-volume temporary path, verify archive integrity, then atomically replace target (T08)."""
     cbz_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cbz_path.with_suffix(".cbz.tmp")
+    tmp_path = cbz_path.parent / f".{cbz_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
     used_names = set()
     try:
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED, strict_timestamps=False) as zf:
@@ -647,7 +651,15 @@ def _build_cbz(
                 zf.write(img, arcname=arcname, compress_type=zipfile.ZIP_STORED)
             if comic_info_xml is not None:
                 zf.writestr("ComicInfo.xml", comic_info_xml, compress_type=zipfile.ZIP_DEFLATED)
-        tmp_path.replace(cbz_path)
+        # Validate temp archive BEFORE replacing any existing valid CBZ!
+        chk = verify_cbz_archive(
+            tmp_path,
+            expected_pages=len(image_paths),
+            require_comicinfo=(comic_info_xml is not None),
+        )
+        if not chk["ok"]:
+            raise OSError(f"临时 CBZ 校验失败（已保留旧归档）：{chk['error']}")
+        os.replace(tmp_path, cbz_path)
     except Exception:
         if tmp_path.exists():
             try:
@@ -1434,6 +1446,8 @@ def organize_and_package(
     require_payload: bool = False,
     temporary_source: bool = False,
     pdf_as_novel: bool = False,
+    image_slots: Optional[Dict[Path, Tuple[str, int]]] = None,
+    expected_images: int = 0,
 ) -> PackageResult:
     """Sort, verify, rename, and package downloaded comics, videos, novels, and attachments."""
     output_root = Path(output_root)
@@ -1487,6 +1501,11 @@ def organize_and_package(
 
     raw_videos, raw_novels, raw_other_attachments = _split_non_image_media(all_non_images, pdf_as_novel=pdf_as_novel)
 
+    if image_slots:
+        # Names in a transport batch are message IDs or relative sequence numbers.
+        # Only the original selection determines page order, including after a retry.
+        raw_page_images.sort(key=lambda p: image_slots.get(p, ("", expected_images + 1))[1])
+        raw_cover_images.sort(key=lambda p: image_slots.get(p, ("", expected_images + 1))[1])
     seen_hashes: set = set()
     valid_covers, cover_corrupt, cover_dups = _filter_and_dedup_images(
         raw_cover_images,
@@ -1524,6 +1543,17 @@ def organize_and_package(
     final_images: List[Path] = []
     image_dimensions: Dict[Path, Tuple[int, int]] = {}
 
+    published = {}
+
+    additional_images: List[Tuple[str, str]] = []
+
+    def record_image(source: Path, target: Path) -> None:
+        if image_slots and source in image_slots:
+            iid, _ = image_slots[source]
+            published[iid] = {"name": target.name, "size": target.stat().st_size, "sha256": _sha256_file(target)}
+        elif expected_images:
+            additional_images.append((target.name, _sha256_file(target)))
+
     # Copy validated cover images first: 000_cover.jpg (or 000_cover_01.jpg)
     for idx, (src, ext, dims) in enumerate(valid_covers, start=1):
         if len(valid_covers) == 1:
@@ -1533,15 +1563,19 @@ def organize_and_package(
         dst = target_dir / dst_name
         _publish_file(src, dst, temporary_source=temporary_source)
         final_images.append(dst)
+        record_image(src, dst)
         if dims:
             image_dimensions[dst] = dims
 
     # Copy validated sorted comment comic pages: 001.jpg, 002.jpg, ...
-    pad = max(3, len(str(max(1, len(valid_pages)))))
+    max_slot = max((slot for _, slot in (image_slots or {}).values()), default=0)
+    pad = max(3, len(str(max(1, len(valid_pages), max_slot))))
     for idx, (src, ext, dims) in enumerate(valid_pages, start=1):
-        dst = target_dir / f"{idx:0{pad}d}{ext}"
+        slot = image_slots[src][1] if image_slots and src in image_slots else max_slot + idx
+        dst = target_dir / f"{slot:0{pad}d}{ext}"
         _publish_file(src, dst, temporary_source=temporary_source)
         final_images.append(dst)
+        record_image(src, dst)
         if dims:
             image_dimensions[dst] = dims
 
@@ -1650,7 +1684,7 @@ def organize_and_package(
 
     has_non_image_payload = bool(saved_videos or saved_novels or saved_attachments)
     final_folder: Optional[Path] = target_dir
-    if not keep_folder and not has_non_image_payload and (cbz_path or pdf_path):
+    if not keep_folder and not has_non_image_payload and (cbz_path or pdf_path) and len(published) >= expected_images:
         shutil.rmtree(target_dir, ignore_errors=True)
         final_folder = None
 
@@ -1674,6 +1708,8 @@ def organize_and_package(
         novel_count=len(saved_novels),
         total_bytes=total_bytes,
         media_files=media_files,
+        image_members=published,
+        additional_images=additional_images,
     )
 
 
@@ -1850,3 +1886,174 @@ def repackage_folder(
         total_bytes=total_bytes,
         media_files=media_files,
     )
+
+
+def verify_cbz_archive(
+    cbz_path: Path,
+    *,
+    expected_pages: Optional[int] = None,
+    require_comicinfo: bool = True,
+    expected_members: Optional[Sequence[Tuple[str, str]]] = None,
+) -> Dict[str, Any]:
+    """Verify a CBZ archive by opening it, checking CRC, member order, page count, and ComicInfo.xml."""
+    p = Path(cbz_path)
+    if not p.is_file() or p.stat().st_size <= 0:
+        return {"ok": False, "error": "CBZ 文件不存在或为空", "page_count": 0, "has_comicinfo": False, "members": []}
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            # Reading expected images below already checks their CRCs. Include every other member too.
+            bad = zf.testzip() if expected_members is None else None
+            if bad is not None:
+                return {"ok": False, "error": f"CBZ 成员校验失败：{bad}", "page_count": 0, "has_comicinfo": False, "members": []}
+            names = zf.namelist()
+            # Reject zip-slip traversal or absolute archive entries (T21)
+            for member_name in names:
+                norm_m = str(member_name or "").replace("\\", "/")
+                if "\x00" in norm_m or norm_m.startswith("/") or re.match(r"^[A-Za-z]:", norm_m) or ".." in norm_m.split("/"):
+                    return {
+                        "ok": False,
+                        "error": f"安全拦截：CBZ 包含危险路径成员（{member_name}）",
+                        "page_count": 0,
+                        "has_comicinfo": False,
+                        "members": [],
+                    }
+            image_members = [n for n in names if Path(n).suffix.lower() in SUPPORTED_IMAGE_EXTS]
+            if expected_members is not None:
+                for entry in zf.infolist():
+                    if Path(entry.filename).suffix.lower() not in SUPPORTED_IMAGE_EXTS and entry.filename != "ComicInfo.xml":
+                        with zf.open(entry) as other:
+                            while other.read(1024 * 1024):
+                                pass
+                if image_members != [name for name, _ in expected_members] or len(set(image_members)) != len(image_members):
+                    return {"ok": False, "page_count": len(image_members), "error": "CBZ 页位与锁定清单不一致"}
+                for name, expected in expected_members:
+                    digest = hashlib.sha256()
+                    with zf.open(name) as member:
+                        for chunk in iter(lambda: member.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    if digest.hexdigest() != expected:
+                        return {"ok": False, "page_count": len(image_members), "error": f"CBZ 图片校验失败：{name}"}
+            has_ci = "ComicInfo.xml" in names
+            ci_valid = False
+            ci_page_count: Optional[int] = None
+            cover_marked = False
+            if has_ci:
+                try:
+                    raw_xml = zf.read("ComicInfo.xml")
+                    meta = parse_comic_info_xml(raw_xml)
+                    ci_valid = meta is not None
+                    if meta is not None:
+                        ci_page_count = meta.page_count
+                    cover_marked = b'Type="FrontCover"' in raw_xml or b"Type='FrontCover'" in raw_xml
+                except Exception:
+                    ci_valid = False
+            if not image_members:
+                return {"ok": False, "error": "CBZ 中无有效图片页", "page_count": 0, "has_comicinfo": has_ci, "members": []}
+            # Check natural page order of image members
+            natural_sorted = sorted(image_members, key=lambda n: _natural_page_sort_key(Path(n)))
+            natural_order_ok = (image_members == natural_sorted)
+            if require_comicinfo and not ci_valid:
+                return {"ok": False, "error": "ComicInfo.xml 缺失或格式无效", "page_count": len(image_members), "has_comicinfo": has_ci, "members": image_members}
+            if require_comicinfo and ci_page_count is not None and ci_page_count != len(image_members):
+                return {
+                    "ok": False,
+                    "error": f"ComicInfo.xml PageCount ({ci_page_count}) 与实际图片页数 ({len(image_members)}) 不一致",
+                    "page_count": len(image_members),
+                    "has_comicinfo": ci_valid,
+                    "members": image_members,
+                }
+            if expected_pages is not None and len(image_members) < int(expected_pages):
+                return {
+                    "ok": False,
+                    "error": f"CBZ 页数不足（仅 {len(image_members)}/{expected_pages} 页）",
+                    "page_count": len(image_members),
+                    "has_comicinfo": ci_valid,
+                    "members": image_members,
+                }
+            return {
+                "ok": True,
+                "error": "",
+                "page_count": len(image_members),
+                "comicinfo_page_count": ci_page_count,
+                "has_comicinfo": ci_valid,
+                "cover_marked": cover_marked,
+                "natural_order_ok": natural_order_ok,
+                "members": image_members,
+                "size_bytes": p.stat().st_size,
+            }
+    except Exception as exc:
+        return {"ok": False, "error": f"CBZ 打开失败：{exc}", "page_count": 0, "has_comicinfo": False, "members": []}
+
+
+def verify_pdf_file(pdf_path: Path) -> Dict[str, Any]:
+    """Verify PDF header, non-zero size, and EOF marker before publishing."""
+    p = Path(pdf_path)
+    if not p.is_file():
+        return {"ok": False, "error": "PDF 文件不存在", "size_bytes": 0}
+    size = p.stat().st_size
+    if size < 32:
+        return {"ok": False, "error": "PDF 文件过小或为空", "size_bytes": size}
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(5)
+            fh.seek(max(0, size - 1024))
+            tail = fh.read(1024)
+        if head != b"%PDF-":
+            return {"ok": False, "error": "PDF 文件头无效", "size_bytes": size}
+        if b"%%EOF" not in tail:
+            return {"ok": False, "error": "PDF 结尾截断（缺少 %%EOF）", "size_bytes": size}
+        return {"ok": True, "error": "", "size_bytes": size}
+    except OSError as exc:
+        return {"ok": False, "error": f"PDF 读取异常：{exc}", "size_bytes": size}
+
+
+def rebuild_pdf_from_verified_cbz(
+    cbz_path: Path,
+    pdf_out: Path,
+    *,
+    metadata: Optional[ComicMetadata] = None,
+    log: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Rebuild ONLY the PDF from an already-verified CBZ (e.g. after raw folder deletion) without touching existing valid archives."""
+    cbz_check = verify_cbz_archive(cbz_path, require_comicinfo=False)
+    if not cbz_check["ok"]:
+        return {"ok": False, "error": f"无法从 CBZ 生成 PDF：{cbz_check['error']}", "pdf_path": None}
+
+    pdf_target = Path(pdf_out)
+    pdf_target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tg_pdf_rebuild_") as tmp:
+        tmp_dir = Path(tmp)
+        extracted: List[Path] = []
+        parsed_meta = metadata
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            if parsed_meta is None and "ComicInfo.xml" in zf.namelist():
+                try:
+                    parsed_meta = parse_comic_info_xml(zf.read("ComicInfo.xml"))
+                except Exception:
+                    parsed_meta = None
+            members = sorted(cbz_check["members"], key=lambda n: _natural_page_sort_key(Path(n)))
+            for idx, mname in enumerate(members, 1):
+                ext = Path(mname).suffix.lower() or ".jpg"
+                out_img = tmp_dir / f"{idx:05d}{ext}"
+                out_img.write_bytes(zf.read(mname))
+                extracted.append(out_img)
+        if not extracted:
+            return {"ok": False, "error": "CBZ 中未提取到有效图片", "pdf_path": None}
+
+        tmp_pdf = pdf_target.parent / f".{pdf_target.name}.{os.getpid()}.{int(time.time() * 1000)}.tmp"
+        try:
+            built = _build_pdf(extracted, tmp_pdf, log=log, metadata=parsed_meta)
+            if not built or not tmp_pdf.is_file():
+                raise RuntimeError("PDF 构建未输出文件")
+            chk = verify_pdf_file(tmp_pdf)
+            if not chk["ok"]:
+                raise RuntimeError(chk["error"])
+            os.replace(tmp_pdf, pdf_target)
+            return {"ok": True, "error": "", "pdf_path": str(pdf_target), "size_bytes": chk["size_bytes"], "page_count": len(extracted)}
+        except Exception as exc:
+            if tmp_pdf.exists():
+                try:
+                    tmp_pdf.unlink()
+                except OSError:
+                    pass
+            return {"ok": False, "error": f"PDF 生成失败（原 CBZ 与旧文件保持完好）：{exc}", "pdf_path": None}

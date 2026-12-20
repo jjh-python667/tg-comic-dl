@@ -37,7 +37,8 @@ class TestParser(unittest.TestCase):
 
         l3 = parse_telegram_link("https://t.me/c/1924435530/48334?single")
         assert l3 is not None
-        self.assertEqual((l3.chat, l3.post_id, l3.is_private), ("1924435530", 48334, True))
+        self.assertEqual((l3.chat, l3.post_id, l3.is_private, l3.is_single), ("1924435530", 48334, True, True))
+        self.assertEqual(l3.canonical_url, "https://t.me/c/1924435530/48334?single")
 
         l4 = parse_telegram_link("t.me/s/my_chan/99")
         assert l4 is not None
@@ -46,18 +47,23 @@ class TestParser(unittest.TestCase):
         l5 = parse_telegram_link("https://t.me/c/1492447836/251015/251021")
         assert l5 is not None
         self.assertEqual((l5.chat, l5.post_id, l5.topic_id), ("1492447836", 251021, 251015))
+        self.assertEqual(l5.canonical_url, "https://t.me/c/1492447836/251021?thread=251015")
 
     def test_extract_and_dedup_links(self) -> None:
         text = """
         第一本 https://t.me/comic_a/100
-        https://t.me/comic_a/100?comment=999
+        单条相册成员 https://t.me/comic_a/100?single
+        独立评论链接 https://t.me/comic_a/100?comment=999
         https://t.me/c/123456789/42?single
         无效文字
         """
         links = extract_links_from_text(text)
-        self.assertEqual(len(links), 2)
+        # Whole post, single album member (?single), and specific comment (?comment=) all remain distinct
+        self.assertEqual(len(links), 4)
         self.assertEqual(links[0].canonical_url, "https://t.me/comic_a/100")
-        self.assertEqual(links[1].canonical_url, "https://t.me/c/123456789/42")
+        self.assertEqual(links[1].canonical_url, "https://t.me/comic_a/100?single")
+        self.assertEqual(links[2].canonical_url, "https://t.me/comic_a/100?comment=999")
+        self.assertEqual(links[3].canonical_url, "https://t.me/c/123456789/42?single")
 
     def test_sanitize_filename_windows(self) -> None:
         self.assertEqual(sanitize_filename('【汉化】测试:漫画/第一话?*...  '), "【汉化】测试 漫画 第一话")

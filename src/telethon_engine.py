@@ -196,6 +196,57 @@ def _sender_key_telethon(msg: Any) -> str:
     return "unknown"
 
 
+TELETHON_STALL_TIMEOUT = 120.0
+
+
+async def _await_with_stall_timeout(
+    coro: Any,
+    *,
+    stall_timeout: float,
+    get_last_progress: Callable[[], float],
+    cancel_event: Optional[threading.Event] = None,
+    clock: Callable[[], float] = time.monotonic,
+    poll_interval: float = 0.5,
+) -> Any:
+    """Await a download coroutine using inactivity/stall timeout instead of a fixed wall-clock cap.
+
+    A 2 GiB file streaming steadily at 1 MiB/s (2048 s > 1800 s) keeps resetting `last_progress`
+    and completes cleanly; a genuine stall with zero byte increase triggers `asyncio.TimeoutError`.
+    """
+    task = asyncio.ensure_future(coro)
+    eff_stall = max(0.05, float(stall_timeout or TELETHON_STALL_TIMEOUT))
+    eff_poll = max(0.01, min(float(poll_interval or 0.5), eff_stall / 3.0))
+    try:
+        while not task.done():
+            if cancel_event and cancel_event.is_set():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                raise TdlError("任务已被用户取消。")
+            idle_sec = clock() - get_last_progress()
+            if idle_sec >= eff_stall:
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                raise asyncio.TimeoutError(f"下载停滞超过 {eff_stall:.0f} 秒无新增字节")
+            done_set, _ = await asyncio.wait({task}, timeout=eff_poll)
+            if done_set:
+                break
+        return task.result()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        raise
+
+
 def _media_key(msg: Any) -> Optional[Tuple[str, int]]:
     for kind in ("photo", "document"):
         mid = getattr(getattr(msg, kind, None), "id", None)
@@ -404,6 +455,10 @@ async def _download_with_telethon_async(
 
         is_saved_direct = _is_saved_direct_link(link)
         allow_telegraph = opts.media_mode in ("all", "comic")
+        locked_manifest = opts.locked_manifest if isinstance(opts.locked_manifest, dict) else None
+        scope_used = str(opts.scope or (locked_manifest.get("scope") if locked_manifest else "") or "")
+        manifest_hash_used = str(opts.manifest_hash or (locked_manifest.get("manifest_hash") if locked_manifest else "") or "")
+        drift_warnings: List[str] = []
 
         if is_saved_direct:
             on_progress("连接收藏夹 (Saved Messages) 并读取消息", 12)
@@ -507,7 +562,126 @@ async def _download_with_telethon_async(
         candidates: List[Tuple[Any, str]] = []
         use_main_post_payload = False
 
-        if is_saved_direct:
+        if locked_manifest is not None:
+            # Safety Guard #7: Execute strictly against user-confirmed immutable manifest snapshot!
+            locked_items = [x for x in (locked_manifest.get("items") or []) if isinstance(x, dict)]
+            if not locked_items:
+                raise TdlError("锁定清单为空，未执行下载。")
+            used_anchor = int(locked_manifest.get("anchor_post_id") or link.post_id)
+            raw_title = (
+                opts.custom_title.strip()
+                or str(locked_manifest.get("title") or "").strip()
+                or (f"saved_{link.post_id}" if is_saved_direct else f"{link.chat}_{link.post_id}")
+            )
+            caption = str(locked_manifest.get("caption") or caption or "")
+            locked_comment_map = {
+                int(x["msg_id"]): x
+                for x in locked_items
+                if str(x.get("origin") or "") == "comment" and int(x.get("msg_id") or 0) > 0
+            }
+            locked_main_map = {
+                int(x["msg_id"]): x
+                for x in locked_items
+                if str(x.get("origin") or "") == "main_post" and int(x.get("msg_id") or 0) > 0
+            }
+            telegraph_urls = list(
+                dict.fromkeys(
+                    str(x.get("url") or "").strip()
+                    for x in locked_items
+                    if str(x.get("origin") or "") == "telegraph" and str(x.get("url") or "").strip()
+                )
+            )
+            log(
+                f"[Telethon 清单锁定] 严格按快照 #{manifest_hash_used[:8]} 跨群直连拉取："
+                f"主帖 {len(locked_main_map)} 项 / 评论区 {len(locked_comment_map)} 项 / 外链 {len(telegraph_urls)} 个"
+            )
+
+            def _check_drift(msg_obj: Any, locked_it: Dict[str, Any]) -> bool:
+                expected_mk = str(locked_it.get("media_key") or "").strip()
+                if not expected_mk:
+                    return True
+                mk_t = _media_key(msg_obj)
+                actual_mk = f"{mk_t[0].capitalize()}:{mk_t[1]}" if mk_t else ""
+                if actual_mk and actual_mk.lower() != expected_mk.lower():
+                    drift_warnings.append(
+                        f"消息 #{msg_obj.id} 媒体已变更（原 {expected_mk} -> 现 {actual_mk}），已阻止下载。"
+                    )
+                    return False
+                return True
+
+            locked_main_msgs: List[Tuple[Any, str]] = []
+            if locked_main_map:
+                fetched_main = await client.get_messages(entity, ids=sorted(locked_main_map))
+                if not isinstance(fetched_main, list):
+                    fetched_main = [fetched_main] if fetched_main is not None else []
+                found_main_ids: Set[int] = set()
+                for fm in fetched_main:
+                    if fm is None or getattr(fm, "id", None) not in locked_main_map:
+                        continue
+                    found_main_ids.add(int(fm.id))
+                    if not _check_drift(fm, locked_main_map[int(fm.id)]):
+                        continue
+                    mk = _classify_telethon_msg(fm)
+                    if mk != "none":
+                        locked_main_msgs.append((fm, mk))
+                missing_main = sorted(set(locked_main_map) - found_main_ids)
+                if missing_main:
+                    drift_warnings.append(f"锁定主帖消息已删除或不可访问：{missing_main[:5]}")
+
+            locked_comment_msgs: List[Tuple[Any, str]] = []
+            if locked_comment_map:
+                on_progress("通过评论接口直连定位锁定消息（无需加群）", 28)
+                found_comment_ids: Set[int] = set()
+                for attempt in range(2):
+                    try:
+                        async for cm in client.iter_messages(entity, reply_to=used_anchor, reverse=True):
+                            if cancel_event and cancel_event.is_set():
+                                raise TdlError("任务已被用户取消。")
+                            cm_id = int(getattr(cm, "id", 0) or 0)
+                            if cm_id not in locked_comment_map:
+                                # Strictly ignore any newly posted comments outside the locked manifest!
+                                continue
+                            found_comment_ids.add(cm_id)
+                            if not _check_drift(cm, locked_comment_map[cm_id]):
+                                continue
+                            mk = _classify_telethon_msg(cm)
+                            if mk != "none":
+                                locked_comment_msgs.append((cm, mk))
+                            if len(found_comment_ids) >= len(locked_comment_map):
+                                break
+                        break
+                    except FloodWaitError as exc:
+                        wait_s = int(getattr(exc, "seconds", 5) or 5) + 1
+                        if attempt:
+                            raise TdlError(f"读取评论仍受限，请在 {wait_s} 秒后重试。") from exc
+                        await _async_cancellable_sleep(wait_s, cancel_event)
+                missing_c = sorted(set(locked_comment_map) - found_comment_ids)
+                if missing_c:
+                    drift_warnings.append(f"锁定评论消息已删除或不可访问：{missing_c[:5]}")
+
+            locked_comment_msgs.sort(key=lambda item: item[0].id)
+            locked_main_msgs.sort(key=lambda item: item[0].id)
+
+            locked_explicit_tgph = bool(telegraph_urls)
+            locked_main_covers = [(m, k) for m, k in locked_main_msgs if k == "image"]
+            locked_main_non_covers = [(m, k) for m, k in locked_main_msgs if k != "image"]
+
+            if locked_comment_msgs:
+                # T06: Keep main-post MP4/PDF/EPUB/TXT in candidates alongside comment items (never drop or classify as cover!)
+                candidates = list(locked_comment_msgs) + list(locked_main_non_covers)
+                cover_msgs = [m for m, _k in locked_main_covers]
+                use_main_post_payload = False
+            elif locked_main_msgs:
+                candidates = locked_main_msgs
+                cover_msgs = []
+                use_main_post_payload = True
+            else:
+                cover_msgs = []
+                if not telegraph_urls:
+                    detail = "；".join(drift_warnings) if drift_warnings else "锁定清单中的消息均已不存在或发生变化。"
+                    raise TdlError(f"无法按锁定清单下载：{detail}")
+
+        elif is_saved_direct:
             use_main_post_payload = True
             candidates = list(saved_direct_msgs)
             if allow_telegraph and not candidates and not telegraph_urls and cover_inline_btn_urls:
@@ -587,6 +761,27 @@ async def _download_with_telethon_async(
                         candidates = kept
 
             candidates.sort(key=lambda item: item[0].id)
+
+            # Safety Guard #3: When user copied a specific `?comment=X` link, strictly isolate that comment (or its album if requested)
+            if link.comment_id and opts.scope not in ("all_comments", "post_and_comments", "by_sender"):
+                target_cid = int(link.comment_id)
+                all_by_id = {int(m.id): m for m in all_replies if getattr(m, "id", None)}
+                target_cm = all_by_id.get(target_cid)
+                wanted_cids: Set[int] = {target_cid}
+                if opts.scope == "message_album" and target_cm is not None and getattr(target_cm, "grouped_id", None):
+                    gid_t = target_cm.grouped_id
+                    wanted_cids = {int(m.id) for m in all_replies if getattr(m, "grouped_id", None) == gid_t}
+                scoped = [(m, k) for m, k in candidates if int(m.id) in wanted_cids]
+                if not scoped and target_cm is not None:
+                    mk_t = _classify_telethon_msg(target_cm)
+                    if mk_t in ("image", "video", "novel", "archive"):
+                        scoped = [(target_cm, mk_t)]
+                candidates = scoped
+                cover_msgs = []
+                scope_used = opts.scope or "single_comment"
+                log(f"[Telethon 精准评论范围] 链接指定评论 #{target_cid}，严格限定为 {len(candidates)} 项。")
+                if not candidates and not telegraph_urls:
+                    raise TdlError(f"未在评论区找到指定评论 #{target_cid} 的可下载媒体。")
 
             # Inline-button chained link fallback when there is no direct comment media and no Telegraph URL in text
             if allow_telegraph and len(candidates) <= 2 and all(k == "image" for _, k in candidates):
@@ -761,7 +956,20 @@ async def _download_with_telethon_async(
                     ext = str(msg.file.ext)
             if ext.lower() not in IMAGE_EXTS | NON_IMAGE_MEDIA_EXTS:
                 ext = default_ext
-            return staging / f"{msg.id}_{sanitize_filename(orig_name, fallback=default_stem)}{ext}"
+            prefix = ""
+            if opts.delivery_items and kind == "image":
+                peer = getattr(msg, "peer_id", None)
+                src_cid = getattr(peer, "channel_id", 0) or getattr(peer, "chat_id", 0) or 0
+                if src_cid:
+                    # Disambiguate cross-chat same-message-ID images when delivery_items has collisions.
+                    same_mid_chats = {
+                        str(it.get("source_chat_id") or "")
+                        for it in opts.delivery_items
+                        if int(it.get("msg_id") or 0) == int(msg.id) and str(it.get("source_chat_id") or "")
+                    }
+                    if len(same_mid_chats) > 1 and str(src_cid) in same_mid_chats:
+                        prefix = f"src{src_cid}_"
+            return staging / f"{prefix}{msg.id}_{sanitize_filename(orig_name, fallback=default_stem)}{ext}"
 
         # A FloodWait applies to the client, including queued items and the
         # second pass. Concurrent responses may extend, never shorten, the wait.
@@ -789,137 +997,191 @@ async def _download_with_telethon_async(
             target_path = _make_target_path(msg, kind)
             cur_msg = msg
             last_err = ""
-            dl_timeout = TELETHON_LARGE_DOWNLOAD_TIMEOUT if kind in ("video", "novel", "archive") else TELETHON_DOWNLOAD_TIMEOUT
+            # T09: Atomically reserve quota slot BEFORE issuing any network download_media call!
+            # When byte-limited with progress_callback streaming, reserve the file slot (`expected_bytes=0`)
+            # unless strict_unknown blocks unknown sizes, so mid-stream byte progress callbacks can still enforce exact cutoffs
+            # while reserving the file slot atomically against concurrent workers!
+            est_size = 0
+            f_obj_est = getattr(msg, "file", None)
+            if f_obj_est is not None and getattr(f_obj_est, "size", None):
+                est_size = int(f_obj_est.size or 0)
+            res_id = 0
+            committed_or_released = False
+            if eff_guard is not None:
+                if getattr(opts, "unknown_size_policy", ""):
+                    eff_guard.set_unknown_size_policy(opts.unknown_size_policy)
+                # For single-worker streaming byte-capped mode with progress_callback, reserve slot with 0 bytes so
+                # _prog_cb handles exact mid-stream byte cutoff cleanly; for multi-worker or strict mode, reserve est_size.
+                reserve_bytes_arg = 0 if (supports_prog_cb and concurrency == 1 and eff_guard.max_bytes > 0) else est_size
+                ok_res, res_reason, res_id = eff_guard.reserve_slot(
+                    reserve_bytes_arg,
+                    unknown_size=(est_size <= 0),
+                    strict_unknown=(eff_guard.unknown_size_policy == "strict_block"),
+                )
+                if not ok_res:
+                    if not quota_reason_box:
+                        quota_reason_box.append(res_reason)
+                    quota_stop_event.set()
+                    return msg, False, "quota"
+
+            stall_timeout = (
+                max(float(TELETHON_STALL_TIMEOUT), 180.0)
+                if kind in ("video", "novel", "archive")
+                else float(TELETHON_DOWNLOAD_TIMEOUT)
+            )
+            progress_state = {"last_ts": time.monotonic(), "last_bytes": -1}
 
             def _prog_cb(received: int, _total: int) -> None:
+                rec_i = max(0, int(received))
+                if rec_i > progress_state["last_bytes"]:
+                    progress_state["last_bytes"] = rec_i
+                    progress_state["last_ts"] = time.monotonic()
                 if cancel_event and cancel_event.is_set():
                     raise TdlError("任务已被用户取消。")
-                stop_r = _check_live_quota(int(msg.id), int(received))
-                if stop_r and not (_total and received == _total and eff_guard
+                stop_r = _check_live_quota(int(msg.id), rec_i)
+                if stop_r and not (_total and rec_i == _total and eff_guard
                                    and eff_guard.current_bytes + eff_guard.base_bytes == eff_guard.max_bytes):
                     raise QuotaExceededError(stop_r)
 
-            for attempt in range(1, max(1, max_attempts) + 1):
-                if cancel_event and cancel_event.is_set():
-                    return msg, False, "cancelled"
-                if _check_live_quota():
-                    return msg, False, "quota"
-
-                # Remove any stale 0-byte or partial file from a previous attempt
-                if target_path.exists():
-                    try:
-                        target_path.unlink()
-                    except OSError:
-                        pass
-
-                try:
-                    await _wait_for_flood()
+            try:
+                for attempt in range(1, max(1, max_attempts) + 1):
                     if cancel_event and cancel_event.is_set():
                         return msg, False, "cancelled"
                     if _check_live_quota():
                         return msg, False, "quota"
-                    dl_kwargs: Dict[str, Any] = {"file": str(target_path)}
-                    if supports_prog_cb and (cancel_event or eff_guard or on_quota_tick or on_speed_tick):
-                        dl_kwargs["progress_callback"] = _prog_cb
-                    saved = await asyncio.wait_for(
-                        client.download_media(cur_msg, **dl_kwargs),
-                        timeout=dl_timeout,
-                    )
-                    in_flight_bytes.pop(int(msg.id), None)
-                    actual_path = Path(saved) if saved else target_path
-                    if actual_path.resolve().parent != staging.resolve():
-                        raise OSError("下载路径超出临时目录")
-                    if not actual_path.exists() or actual_path.stat().st_size <= 0:
-                        if actual_path.exists():
-                            try:
-                                actual_path.unlink()
-                            except OSError:
-                                pass
-                        raise OSError("下载文件为空 (0 字节)")
 
-                    if actual_path.suffix.lower() not in NON_IMAGE_MEDIA_EXTS:
-                        ok, _norm_ext, _, reason = image_checks.inspect(actual_path)
-                        if not ok:
-                            try:
-                                actual_path.unlink()
-                            except OSError:
-                                pass
-                            raise OSError(f"图片校验失败: {reason}")
-
-                    file_size = actual_path.stat().st_size
-                    actual_path.replace(raw_comments_dir / actual_path.name)
-                    completed_bytes += file_size
-                    done_ids.add(int(msg.id))
-                    cur_done = len(done_ids)
-                    pct = 35 + int(47 * min(cur_done, total_count) / max(total_count, 1))
-                    on_progress(f"{stage_prefix} ({cur_done}/{total_count} {unit_label})", pct)
-                    if on_page_progress:
-                        on_page_progress(cur_done, total_count)
-                    if cur_done % 5 == 0 or cur_done == total_count:
-                        log(f"[Telethon] 进度 {cur_done}/{total_count}")
-                    _check_live_quota(force_speed=True)
-                    return msg, True, ""
-
-                except QuotaExceededError as exc:
-                    in_flight_bytes.pop(int(msg.id), None)
+                    # Remove any stale 0-byte or partial file from a previous attempt
                     if target_path.exists():
                         try:
                             target_path.unlink()
                         except OSError:
                             pass
-                    if not quota_reason_box:
-                        quota_reason_box.append(exc.reason)
-                    quota_stop_event.set()
-                    return msg, False, "quota"
 
-                except FloodWaitError as exc:
-                    in_flight_bytes.pop(int(msg.id), None)
-                    wait_s = int(getattr(exc, "seconds", 5) or 5) + 1
-                    last_err = f"FloodWait({wait_s}s)"
-                    log(f"[Telethon] 触发限流，等待 {wait_s}s 后重试 #{msg.id} (第 {attempt}/{max_attempts} 次)...")
-                    flood_until = max(flood_until, time.monotonic() + wait_s)
-
-                except FileReferenceExpiredError:
-                    in_flight_bytes.pop(int(msg.id), None)
-                    last_err = "FileReferenceExpired"
-                    log(f"[Telethon] #{msg.id} 文件引用过期，正在刷新消息...")
-                    refreshed = await _refresh_telethon_message(
-                        client,
-                        entity,
-                        used_anchor,
-                        int(msg.id),
-                        is_main_post=use_main_post_payload,
-                    )
-                    if refreshed is not None:
-                        cur_msg = refreshed
-                    elif attempt >= max_attempts:
-                        return msg, False, last_err
-
-                except (TimeoutError, asyncio.TimeoutError, OSError, RPCError) as exc:
-                    in_flight_bytes.pop(int(msg.id), None)
-                    last_err = f"{type(exc).__name__}: {exc}"
-                    if target_path.exists():
-                        try:
-                            target_path.unlink()
-                        except OSError:
-                            pass
-                    if attempt < max_attempts and not quota_stop_event.is_set():
-                        backoff = TELETHON_RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
-                        log(
-                            f"[Telethon] #{msg.id} 下载失败（第 {attempt}/{max_attempts} 次），"
-                            f"{backoff:.1f}s 后重试：{last_err}"
+                    try:
+                        await _wait_for_flood()
+                        if cancel_event and cancel_event.is_set():
+                            return msg, False, "cancelled"
+                        if _check_live_quota():
+                            return msg, False, "quota"
+                        progress_state["last_ts"] = time.monotonic()
+                        progress_state["last_bytes"] = -1
+                        dl_kwargs: Dict[str, Any] = {"file": str(target_path)}
+                        if supports_prog_cb:
+                            dl_kwargs["progress_callback"] = _prog_cb
+                        saved = await _await_with_stall_timeout(
+                            client.download_media(cur_msg, **dl_kwargs),
+                            stall_timeout=stall_timeout,
+                            get_last_progress=lambda: progress_state["last_ts"],
+                            cancel_event=cancel_event,
                         )
-                        await _async_cancellable_sleep(backoff, cancel_event)
+                        in_flight_bytes.pop(int(msg.id), None)
+                        actual_path = Path(saved) if saved else target_path
+                        if actual_path.resolve().parent != staging.resolve():
+                            raise OSError("下载路径超出临时目录")
+                        if not actual_path.exists() or actual_path.stat().st_size <= 0:
+                            if actual_path.exists():
+                                try:
+                                    actual_path.unlink()
+                                except OSError:
+                                    pass
+                            raise OSError("下载文件为空 (0 字节)")
 
-                except TdlError:
-                    in_flight_bytes.pop(int(msg.id), None)
-                    raise
-                except Exception as exc:
-                    in_flight_bytes.pop(int(msg.id), None)
-                    last_err = f"{type(exc).__name__}: {exc}"
-                    if attempt < max_attempts and not quota_stop_event.is_set():
-                        backoff = TELETHON_RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
-                        await _async_cancellable_sleep(backoff, cancel_event)
+                        if actual_path.suffix.lower() not in NON_IMAGE_MEDIA_EXTS:
+                            ok, _norm_ext, _, reason = image_checks.inspect(actual_path)
+                            if not ok:
+                                try:
+                                    actual_path.unlink()
+                                except OSError:
+                                    pass
+                                raise OSError(f"图片校验失败: {reason}")
+
+                        file_size = actual_path.stat().st_size
+                        actual_path.replace(raw_comments_dir / actual_path.name)
+                        completed_bytes += file_size
+                        done_ids.add(int(msg.id))
+                        if eff_guard is not None and res_id:
+                            # Avoid double-counting bytes already reported via `_prog_cb -> tick()`!
+                            with eff_guard._lock:
+                                eff_guard._reservations.pop(int(res_id), None)
+                                eff_guard.current_bytes = max(eff_guard.current_bytes, completed_bytes)
+                                if eff_guard.current_bytes > eff_guard.observed_floor_bytes:
+                                    eff_guard.observed_floor_bytes = eff_guard.current_bytes
+                                eff_guard.current_files = max(eff_guard.current_files, len(done_ids))
+                            committed_or_released = True
+                        cur_done = len(done_ids)
+                        pct = 35 + int(47 * min(cur_done, total_count) / max(total_count, 1))
+                        on_progress(f"{stage_prefix} ({cur_done}/{total_count} {unit_label})", pct)
+                        if on_page_progress:
+                            on_page_progress(cur_done, total_count)
+                        if cur_done % 5 == 0 or cur_done == total_count:
+                            log(f"[Telethon] 进度 {cur_done}/{total_count}")
+                        _check_live_quota(force_speed=True)
+                        return msg, True, ""
+
+                    except QuotaExceededError as exc:
+                        in_flight_bytes.pop(int(msg.id), None)
+                        if target_path.exists():
+                            try:
+                                target_path.unlink()
+                            except OSError:
+                                pass
+                        if not quota_reason_box:
+                            quota_reason_box.append(exc.reason)
+                        quota_stop_event.set()
+                        return msg, False, "quota"
+
+                    except FloodWaitError as exc:
+                        in_flight_bytes.pop(int(msg.id), None)
+                        wait_s = int(getattr(exc, "seconds", 5) or 5) + 1
+                        last_err = f"FloodWait({wait_s}s)"
+                        log(f"[Telethon] 触发限流，等待 {wait_s}s 后重试 #{msg.id} (第 {attempt}/{max_attempts} 次)...")
+                        flood_until = max(flood_until, time.monotonic() + wait_s)
+
+                    except FileReferenceExpiredError:
+                        in_flight_bytes.pop(int(msg.id), None)
+                        last_err = "FileReferenceExpired"
+                        log(f"[Telethon] #{msg.id} 文件引用过期，正在刷新消息...")
+                        refreshed = await _refresh_telethon_message(
+                            client,
+                            entity,
+                            used_anchor,
+                            int(msg.id),
+                            is_main_post=use_main_post_payload,
+                        )
+                        if refreshed is not None:
+                            cur_msg = refreshed
+                        elif attempt >= max_attempts:
+                            return msg, False, last_err
+
+                    except (TimeoutError, asyncio.TimeoutError, OSError, RPCError) as exc:
+                        in_flight_bytes.pop(int(msg.id), None)
+                        last_err = f"{type(exc).__name__}: {exc}"
+                        if target_path.exists():
+                            try:
+                                target_path.unlink()
+                            except OSError:
+                                pass
+                        if attempt < max_attempts and not quota_stop_event.is_set():
+                            backoff = TELETHON_RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+                            log(
+                                f"[Telethon] #{msg.id} 下载失败（第 {attempt}/{max_attempts} 次），"
+                                f"{backoff:.1f}s 后重试：{last_err}"
+                            )
+                            await _async_cancellable_sleep(backoff, cancel_event)
+
+                    except TdlError:
+                        in_flight_bytes.pop(int(msg.id), None)
+                        raise
+                    except Exception as exc:
+                        in_flight_bytes.pop(int(msg.id), None)
+                        last_err = f"{type(exc).__name__}: {exc}"
+                        if attempt < max_attempts and not quota_stop_event.is_set():
+                            backoff = TELETHON_RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+                            await _async_cancellable_sleep(backoff, cancel_event)
+            finally:
+                if eff_guard is not None and res_id and not committed_or_released:
+                    obs = max(0, int(progress_state.get("last_bytes") or 0))
+                    eff_guard.release_slot(res_id, observed_bytes=obs)
 
             return msg, False, last_err
 
@@ -1006,12 +1268,13 @@ async def _download_with_telethon_async(
             if eff_guard is not None:
                 eff_guard.mark_triggered(truncated_reason)
 
-        # Telegraph fallback/supplement when comment media is empty or sparse (< 3)
+        # Telegraph fallback/supplement — T06: NEVER swallow explicitly locked Telegraph URLs!
         should_fetch_telegraph = (
             not quota_stopped
             and bool(telegraph_urls)
             and (
-                (is_saved_direct and not valid_comment_files)
+                bool(locked_manifest is not None and telegraph_urls)
+                or (is_saved_direct and not valid_comment_files)
                 or (not is_saved_direct and not use_main_post_payload and len(valid_comment_files) < 3)
             )
         )
@@ -1083,7 +1346,8 @@ async def _download_with_telethon_async(
         raw_cover_dir: Optional[Path] = None
         if eff_guard and eff_guard.enforce_live:
             cover_msgs = cover_msgs[:eff_guard.remaining_files()]
-        if not quota_stopped and opts.include_cover and cover_msgs:
+        want_cover_telethon = bool(cover_msgs) if locked_manifest is not None else bool(opts.include_cover and cover_msgs)
+        if not quota_stopped and want_cover_telethon:
             on_progress("下载开头封面图", 84)
             raw_cover_dir = work_dir / "raw_cover"
             raw_cover_dir.mkdir(parents=True, exist_ok=True)
@@ -1131,6 +1395,12 @@ async def _download_with_telethon_async(
                 pass
 
         on_progress("智能分类并整理文件", 90)
+        primary_cid_for_pkg = 0
+        if candidates:
+            p0 = getattr(candidates[0][0], "peer_id", None)
+            primary_cid_for_pkg = int(getattr(p0, "channel_id", 0) or getattr(p0, "chat_id", 0) or 0)
+        if not primary_cid_for_pkg:
+            primary_cid_for_pkg = int(getattr(entity, "id", 0) or 0)
         result = classify_and_package_comic(
             project_root=project_root,
             link=link,
@@ -1143,6 +1413,7 @@ async def _download_with_telethon_async(
             source_kind=source_kind,
             engine_used="telethon",
             image_checks=image_checks,
+            primary_chat_id=primary_cid_for_pkg,
             expected_pages=expected_total or len(valid_comment_files),
             downloaded_pages=len(valid_comment_files),
             author_hint=telegraph_author_hint,
@@ -1150,7 +1421,52 @@ async def _download_with_telethon_async(
             quota_stopped=quota_stopped,
             quota_reason=quota_reason,
         )
-        if (not quota_stopped and source_kind == "telegram" and batch_img
+        # Populate file-level downloaded asset ledger entries
+        landed_assets: List[Dict[str, Any]] = []
+        cand_by_id = {int(m.id): m for m, _ in candidates if getattr(m, "id", None)}
+        for mid in sorted(downloaded_ids):
+            mobj = cand_by_id.get(mid)
+            mk_t = _media_key(mobj) if mobj is not None else None
+            mk_str = f"{mk_t[0].capitalize()}:{mk_t[1]}" if mk_t else ""
+            f_obj = getattr(mobj, "file", None) if mobj is not None else None
+            sz_val = int(getattr(f_obj, "size", 0) or 0) if f_obj is not None else 0
+            fn_val = str(getattr(f_obj, "name", "") or "") if f_obj is not None else ""
+            peer = getattr(mobj, "peer_id", None) if mobj is not None else None
+            src_cid = str(getattr(peer, "channel_id", 0) or getattr(peer, "chat_id", 0) or getattr(entity, "id", 0) or "")
+            landed_assets.append(
+                {
+                    "chat_key": link.chat,
+                    "source_chat_id": src_cid,
+                    "post_id": int(used_anchor or link.post_id),
+                    "msg_id": int(mid),
+                    "origin": "main_post" if (use_main_post_payload or is_saved_direct) else "comment",
+                    "media_key": mk_str,
+                    "file_size": sz_val,
+                    "filename": fn_val,
+                }
+            )
+        result.downloaded_assets = landed_assets
+        result.scope_used = scope_used
+        result.manifest_hash = manifest_hash_used
+        if locked_manifest is not None:
+            result.scope_verified = bool(locked_manifest.get("scope_verified", True))
+            result.comment_scan_status = str(locked_manifest.get("comment_scan_status") or ("verified" if result.scope_verified else "unverified"))
+            result.scan_diagnostics = dict(locked_manifest.get("scan_diagnostics") or {})
+            if (
+                not result.scope_verified
+                and not locked_manifest.get("confirm_main_only")
+                and not result.incomplete_reason
+            ):
+                result.incomplete_reason = str(
+                    locked_manifest.get("unverified_headline")
+                    or "评论区未核实，不得标记整本完成，请重试评论或明确确认仅存主帖。"
+                )
+        if quota_stopped:
+            result.quota_stopped_page = max(1, len(valid_comment_files) + 1)
+            result.quota_remaining_items = max(0, expected_total - len(valid_comment_files))
+        if drift_warnings and not result.incomplete_reason:
+            result.incomplete_reason = "；".join(drift_warnings)
+        if (locked_manifest is None and not link.comment_id and not quota_stopped and source_kind == "telegram" and batch_img
                 and not result.incomplete_reason
                 and expected_replies > len(all_replies)):
             result.incomplete_reason = "评论区导出数量不足，可能有遗漏，请核对正文并重试。"

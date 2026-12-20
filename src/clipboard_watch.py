@@ -133,9 +133,15 @@ class ClipboardWatcher:
 
         self._lock = threading.Lock()
         self._enabled: bool = False
+        self._paused: bool = False
+        self._ignore_own_links: bool = True
         self._captured_count: int = 0
+        self._duplicate_skipped_count: int = 0
+        self._own_copy_suppressed_count: int = 0
         self._recent: List[Dict[str, Any]] = []
         self._seen_keys: Set[Tuple[str, int]] = set()
+        self._own_copy_texts: Dict[str, float] = {}
+        self._own_copy_keys: Dict[Tuple[str, int], float] = {}
         self._last_text: Optional[str] = None
         self._paused_by_quota: bool = False
         self._pause_reason: str = ""
@@ -172,41 +178,76 @@ class ClipboardWatcher:
             self._pause_reason = reason
             self._stop_event.set()
 
+    def _status_locked(self) -> Dict[str, Any]:
+        return {
+            "enabled": self._enabled,
+            "paused": self._paused,
+            "ignore_own_links": self._ignore_own_links,
+            "captured_count": self._captured_count,
+            "duplicate_skipped_count": self._duplicate_skipped_count,
+            "own_copy_suppressed_count": self._own_copy_suppressed_count,
+            "recent": [dict(item) for item in self._recent],
+            "paused_by_quota": self._paused_by_quota,
+            "pause_reason": self._pause_reason,
+        }
+
     def status(self) -> Dict[str, Any]:
         with self._lock:
-            return {
-                "enabled": self._enabled,
-                "captured_count": self._captured_count,
-                "recent": [dict(item) for item in self._recent],
-                "paused_by_quota": self._paused_by_quota,
-                "pause_reason": self._pause_reason,
-            }
+            return self._status_locked()
+
+    def pause(self) -> Dict[str, Any]:
+        """Temporarily pause clipboard capture without forgetting seen links or shutting down."""
+        with self._lock:
+            self._paused = True
+            return self._status_locked()
+
+    def resume(self) -> Dict[str, Any]:
+        """Resume clipboard capture, snapshotting current clipboard so text copied while paused is not auto-fired."""
+        snap = self._safe_read()
+        with self._lock:
+            self._paused = False
+            if snap is not None:
+                self._last_text = snap
+            return self._status_locked()
+
+    def set_ignore_own_links(self, ignore: bool) -> Dict[str, Any]:
+        with self._lock:
+            self._ignore_own_links = bool(ignore)
+            return self._status_locked()
+
+    def register_own_copy(self, text: str, *, ttl_seconds: float = 120.0) -> Dict[str, Any]:
+        """Register text/links copied by this app itself so loopback capture is suppressed (T14)."""
+        norm = (text or "").strip()
+        if not norm:
+            return self.status()
+        expires = time.time() + max(5.0, float(ttl_seconds or 120.0))
+        links = extract_links_from_text(norm)
+        with self._lock:
+            self._own_copy_texts[norm] = expires
+            for ln in links:
+                self._own_copy_keys[ln.dedup_key] = expires
+            # Bound cache size
+            now = time.time()
+            self._own_copy_texts = {k: v for k, v in self._own_copy_texts.items() if v > now}
+            self._own_copy_keys = {k: v for k, v in self._own_copy_keys.items() if v > now}
+            return self._status_locked()
 
     def start(self) -> Dict[str, Any]:
         """Start background clipboard monitoring, snapshotting current clipboard text so old content is ignored."""
         with self._lock:
             if self._enabled and self._thread is not None and self._thread.is_alive():
-                return {
-                    "enabled": self._enabled,
-                    "captured_count": self._captured_count,
-                    "recent": [dict(item) for item in self._recent],
-                    "paused_by_quota": self._paused_by_quota,
-                    "pause_reason": self._pause_reason,
-                }
+                self._paused = False
+                return self._status_locked()
 
         # Snapshot existing clipboard text BEFORE starting so pre-existing clipboard links are never auto-downloaded
         initial_text = self._safe_read()
 
         with self._lock:
             if self._enabled and self._thread is not None and self._thread.is_alive():
-                return {
-                    "enabled": self._enabled,
-                    "captured_count": self._captured_count,
-                    "recent": [dict(item) for item in self._recent],
-                    "paused_by_quota": self._paused_by_quota,
-                    "pause_reason": self._pause_reason,
-                }
+                self._paused = False
+                return self._status_locked()
             self._last_text = initial_text if initial_text is not None else ""
+            self._paused = False
             self._paused_by_quota = False
             self._pause_reason = ""
             stop_ev = threading.Event()
@@ -227,6 +268,7 @@ class ClipboardWatcher:
         """Stop background clipboard monitoring cleanly."""
         with self._lock:
             self._enabled = False
+            self._paused = False
             self._stop_event.set()
             t = self._thread
             self._thread = None
@@ -246,6 +288,8 @@ class ClipboardWatcher:
         with self._lock:
             self._seen_keys.clear()
             self._captured_count = 0
+            self._duplicate_skipped_count = 0
+            self._own_copy_suppressed_count = 0
             self._recent.clear()
             self._paused_by_quota = False
             self._pause_reason = ""
@@ -260,7 +304,7 @@ class ClipboardWatcher:
     def poll_once(self) -> int:
         """Perform a single clipboard check; returns the number of newly captured links."""
         with self._lock:
-            if not self._enabled:
+            if not self._enabled or self._paused:
                 return 0
 
         # Proactively pause if quota has already triggered
@@ -274,23 +318,43 @@ class ClipboardWatcher:
             return 0
 
         with self._lock:
-            if not self._enabled:
+            if not self._enabled or self._paused:
                 return 0
             if text == self._last_text:
                 return 0
             self._last_text = text
 
-        if not text.strip():
+        stripped = text.strip()
+        if not stripped:
             return 0
+
+        # Self-copy loopback suppression (T14): never re-capture text/links generated by this app
+        now = time.time()
+        with self._lock:
+            ignore_own = self._ignore_own_links
+            if ignore_own:
+                exp = self._own_copy_texts.get(stripped, 0.0)
+                if exp > now:
+                    self._own_copy_suppressed_count += 1
+                    return 0
 
         links = extract_links_from_text(text)
         if not links:
             return 0
 
         with self._lock:
-            if not self._enabled:
+            if not self._enabled or self._paused:
                 return 0
-            new_links = [ln for ln in links if ln.dedup_key not in self._seen_keys]
+            filtered_links = []
+            for ln in links:
+                if self._ignore_own_links and self._own_copy_keys.get(ln.dedup_key, 0.0) > now:
+                    self._own_copy_suppressed_count += 1
+                    continue
+                if ln.dedup_key in self._seen_keys:
+                    self._duplicate_skipped_count += 1
+                    continue
+                filtered_links.append(ln)
+            new_links = filtered_links
 
         if not new_links:
             return 0

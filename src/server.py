@@ -21,6 +21,25 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from .cart import DownloadCartStore
+from .catalog import (
+    extract_catalog_entries_from_post,
+    find_adjacent_series_episodes,
+    organize_catalog_against_library,
+)
+from .demo_flow import LocalInteractiveDemoEngine
+from .habit_rules import HabitRuleStore
+from .importers import LocalDropFolderWatcher, parse_any_dropped_input
+from .intent_parser import parse_chinese_intent
+from .monitor import OldPostMonitorStore, SavedMessagesSyncStore
+from .offline_pack import build_real_offline_pack_candidates, plan_budget_offline_pack
+from .repair import compare_version_upgrade, inspect_local_book_pages, match_local_book_against_online_manifest
+from .telegraph import redact_sensitive_text
+from .share_export import (
+    build_redacted_achievement_card,
+    build_redacted_rule_template,
+    translate_error_to_actionable,
+)
 from .categorizer import (
     CLASSIFICATION_MODES,
     DEFAULT_CATEGORY_NAMES,
@@ -31,12 +50,16 @@ from .categorizer import (
     load_category_rules,
     save_category_rules,
 )
+from .inspector import SnapshotStore, build_locked_manifest, inspect_resource_link
 from .jobs import VALID_QUOTA_ACTIONS, VALID_QUOTA_SCOPES, ConfigStore, JobManager
 from .library import ComicLibrary, ComicNotFoundError, ComicRecord
+from .missing_episodes import analyze_local_missing_episodes, search_missing_episode_candidates
 from .packager import ComicMetadata, repackage_folder
-from .parser import VALID_MEDIA_MODES, extract_links_from_text, sanitize_filename
+from .parser import VALID_MEDIA_MODES, extract_links_from_text, inspect_links, parse_any_link, sanitize_filename
 from .proxy_detect import detect_windows_proxy, test_proxy_connectivity
+from .search import ChannelIndexStore, parse_dropped_file_content, search_across_channels
 from .shortcut import DEFAULT_SHORTCUT_NAME, create_desktop_shortcut, get_windows_desktop_dir
+from .smart_rules import ChannelMediaStatsStore, VALID_DOWNLOAD_SCOPES, build_confirmation_summary, compute_scope_selection
 from .subscriptions import SubscriptionStore
 from .tdl_engine import (
     BYTES_PER_GB,
@@ -46,15 +69,19 @@ from .tdl_engine import (
     QuotaGuard,
     PrivateDiscussionError,
     download_comic_with_tdl,
+    invalidate_tdl_session_cache,
     tdl_login_state,
+    tdl_login_status_detail,
     launch_tdl_login_terminal,
     verify_tdl_session,
 )
 from .telethon_engine import (
     download_comic_with_telethon,
+    has_telethon_session,
     is_telethon_logged_in,
     launch_telethon_login_terminal,
 )
+from .thumbs import ThumbnailCache
 
 try:
     from . import trial
@@ -96,6 +123,8 @@ _CONFIG_DEFAULTS: Dict[str, Any] = {
     "max_download_files": 0,
     "quota_scope": "session",
     "quota_action": "stop_all",
+    "unknown_size_policy": "cancellable_chunk",
+    "clipboard_mode": "direct",
 }
 
 _TEXT_NOVEL_EXTS = {".txt", ".md"}
@@ -139,14 +168,31 @@ _COMIC_PAGES_RE = re.compile(r"^/api/library/comics/([^/]+)/pages$")
 _COMIC_PAGE_RE = re.compile(r"^/api/library/comics/([^/]+)/page/(\d+)$")
 _COMIC_FILES_RE = re.compile(r"^/api/library/comics/([^/]+)/files$")
 _COMIC_FILE_RE = re.compile(r"^/api/library/comics/([^/]+)/file/(\d+)$")
+_COMIC_VIDEO_RE = re.compile(r"^/api/library/comics/([^/]+)/video/(\d+)$")
 _COMIC_NOVEL_RE = re.compile(r"^/api/library/comics/([^/]+)/novel/(\d+)$")
 _COMIC_EPUB_CHAPTERS_RE = re.compile(r"^/api/library/comics/([^/]+)/epub/(\d+)/chapters$")
+_COMIC_PROGRESS_RE = re.compile(r"^/api/library/comics/([^/]+)/reading-progress$")
+_DEMO_PAGE_RE = re.compile(r"^/api/demo/page/([^/]+)/(\d+)$")
 _COMIC_DOWNLOAD_RE = re.compile(r"^/api/library/comics/([^/]+)/download$")
 _COMIC_MOVE_RE = re.compile(r"^/api/library/comics/([^/]+)/move$")
 _COMIC_REPACKAGE_RE = re.compile(r"^/api/library/comics/([^/]+)/repackage$")
 _COMIC_DELETE_RE = re.compile(r"^/api/library/comics/([^/]+)/delete$")
 _COMIC_ITEM_RE = re.compile(r"^/api/library/comics/([^/]+)$")
+_INSPECT_GET_RE = re.compile(r"^/api/inspect/([A-Za-z0-9_-]+)$")
+_JOB_DELIVERY_RE = re.compile(r"^/api/jobs/([^/]+)/delivery$")
+_JOB_RECONCILE_RE = re.compile(r"^/api/jobs/([^/]+)/reconcile$")
+_JOB_RETRY_MISSING_RE = re.compile(r"^/api/jobs/([^/]+)/retry-missing$")
+_JOB_REPACKAGE_RE = re.compile(r"^/api/jobs/([^/]+)/repackage$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+_ASSET_MIME_MAP: Dict[str, str] = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +734,11 @@ def _is_not_logged_in_exc(exc: BaseException) -> bool:
     return isinstance(exc, NotLoggedInError) or exc.__class__.__name__ == "NotLoggedInError"
 
 
+def _is_missing_tdl_exc(exc: BaseException) -> bool:
+    msg = str(exc or "")
+    return "未找到 tdl" in msg or ("tdl.exe" in msg.lower() and ("未找到" in msg or "not found" in msg.lower()))
+
+
 def _clamp_scan_limit(raw: Any, default: int = 30, maximum: int = 200) -> int:
     try:
         val = int(raw if raw not in (None, "") else default)
@@ -903,6 +954,18 @@ def _reader_payload(data: Any) -> Any:
     return data
 
 
+# Applied only to a pasted batch. User-selected quotas, credentials, proxy and
+# destination always stay in effect, even when switching media workflows.
+PASTE_LIMIT = 500
+BATCH_PROFILES = {
+    "steady": dict(threads=1, limit=1, keep_folder=True, make_pdf=False, make_cbz=False),
+    "album": dict(media_mode="comic", threads=1, limit=3, keep_folder=True,
+                  make_cbz=True, make_pdf=False, include_archives=True, dedup_images=True),
+    "video": dict(media_mode="video", threads=2, limit=2, keep_folder=True, make_pdf=False, make_cbz=False),
+    "novel": dict(media_mode="novel", threads=1, limit=2, keep_folder=True, make_pdf=False, make_cbz=False),
+}
+
+
 def make_handler(
     project_root: Path,
     config_store: ConfigStore,
@@ -913,12 +976,41 @@ def make_handler(
     bind_host: str = "127.0.0.1",
 ):
     index_html_path = project_root / "web" / "index.html"
+    assets_dir = (project_root / "web" / "assets").resolve()
     favicon_path = project_root / "assets" / "app.ico"
     lib_lock = threading.Lock()
     sub_lock = threading.Lock()
     repackage_lock = threading.Lock()
+    browser_state_lock = threading.Lock()
     lib_cache: Dict[str, ComicLibrary] = {}
     sub_store_holder: List[Optional[SubscriptionStore]] = [subscription_store]
+    browser_db_path = project_root / "data" / "browser_state.db"
+    v2_stores: Dict[str, Any] = {}
+
+    def _get_v2_stores() -> Dict[str, Any]:
+        with browser_state_lock:
+            if not v2_stores:
+                snap = SnapshotStore(browser_db_path)
+                v2_stores["snapshots"] = snap
+                v2_stores["cart"] = DownloadCartStore(browser_db_path, snapshot_store=snap)
+                v2_stores["media_stats"] = ChannelMediaStatsStore(browser_db_path)
+                v2_stores["search_index"] = ChannelIndexStore(browser_db_path)
+                v2_stores["thumbs"] = ThumbnailCache(project_root / "data" / "thumb_cache")
+                v2_stores["habits"] = HabitRuleStore(browser_db_path)
+                v2_stores["drop_folder"] = LocalDropFolderWatcher(browser_db_path)
+                v2_stores["saved_sync"] = SavedMessagesSyncStore(browser_db_path)
+                v2_stores["post_monitor"] = OldPostMonitorStore(browser_db_path)
+                v2_stores["demo30"] = LocalInteractiveDemoEngine(
+                    sandbox_root=project_root / "data" / "demo_sandbox",
+                    isolated_sandbox=True,
+                )
+            return v2_stores
+
+    def _busy_sources() -> set:
+        if callable(getattr(job_manager, "active_source_keys", None)):
+            return job_manager.active_source_keys()
+        return {(str(j.get("chat") or "").lower(), j.get("post_id"))
+                for j in job_manager.list_jobs() if j.get("status") in ("queued", "running")}
 
     def _get_subscription_store() -> SubscriptionStore:
         with sub_lock:
@@ -1146,6 +1238,30 @@ def make_handler(
                 self._send_bytes(data, "text/html; charset=utf-8", status=HTTPStatus.OK, head_only=head_only)
                 return
 
+            if path.startswith("/assets/"):
+                rel = unquote(path[len("/assets/"):]).lstrip("/")
+                if not rel or ".." in rel.split("/") or "\\" in rel:
+                    self._send_json({"error": "Invalid asset path"}, status=400)
+                    return
+                target_asset = (assets_dir / rel).resolve()
+                try:
+                    target_asset.relative_to(assets_dir)
+                except ValueError:
+                    self._send_json({"error": "Forbidden"}, status=403)
+                    return
+                if not target_asset.is_file():
+                    self._send_json({"error": "Asset not found"}, status=404)
+                    return
+                ctype = _ASSET_MIME_MAP.get(target_asset.suffix.lower(), "application/octet-stream")
+                self._send_bytes(
+                    target_asset.read_bytes(),
+                    ctype,
+                    status=HTTPStatus.OK,
+                    cache_control="no-cache",
+                    head_only=head_only,
+                )
+                return
+
             if path == "/favicon.ico":
                 if favicon_path.is_file():
                     self._send_bytes(
@@ -1175,15 +1291,50 @@ def make_handler(
                     trial_count = int(_get_trial_status_compat(lib).get("trial_count") or 0)
                 except Exception:
                     lib_summary = None
-                state = tdl_login_state(project_root, str(cfg.get("proxy") or "")) if local else "unknown"
+                if local:
+                    state = tdl_login_state(project_root, str(cfg.get("proxy") or ""))
+                    _st_raw, state_detail = tdl_login_status_detail(project_root, str(cfg.get("proxy") or ""))
+                    if state != _st_raw:
+                        state_detail = ""
+                else:
+                    state, state_detail = "unknown", ""
                 if not local:
                     cfg = {key: val for key, val in cfg.items()
                            if key not in ("telethon_api_id", "telethon_api_hash", "proxy")}
+                has_telethon_cfg = bool(cfg.get("telethon_api_id") and cfg.get("telethon_api_hash"))
+                telethon_ok = bool(local and is_telethon_logged_in(project_root))
+                if not local:
+                    telethon_state = "not_configured"
+                elif telethon_ok and has_telethon_cfg:
+                    telethon_state = "verified"
+                elif telethon_ok:
+                    telethon_state = "session_present"
+                elif has_telethon_cfg:
+                    telethon_state = "logged_out"
+                else:
+                    telethon_state = "not_configured"
+                cart_summary_brief = {"total_works": 0, "checked_works": 0, "unique_selected_files": 0, "estimated_bytes": 0}
+                if local:
+                    try:
+                        c_sum = _get_v2_stores()["cart"].get_summary(Path(str(cfg.get("output_dir") or "")))
+                        cart_summary_brief = {
+                            "total_works": c_sum["total_works"],
+                            "checked_works": c_sum["checked_works"],
+                            "unique_selected_files": c_sum["unique_selected_files"],
+                            "estimated_bytes": c_sum["estimated_bytes"],
+                            "unknown_size_count": c_sum["unknown_size_count"],
+                            "disk_free_bytes": c_sum["disk_free_bytes"],
+                            "disk_warning": c_sum["disk_warning"],
+                        }
+                    except Exception:
+                        pass
                 self._send_json(
                     {
                         "tdl_logged_in": state == "logged_in",
                         "tdl_login_state": state,
-                        "telethon_logged_in": local and is_telethon_logged_in(project_root),
+                        "tdl_login_detail": state_detail,
+                        "telethon_logged_in": telethon_ok,
+                        "telethon_login_state": telethon_state,
                         "detected_proxy": detect_windows_proxy() if local else "",
                         "config": cfg,
                         "project_root": str(project_root),
@@ -1192,6 +1343,8 @@ def make_handler(
                         "trial_count": trial_count,
                         "quota": _get_quota_status_compat(job_manager, config_store),
                         "clipboard": _get_clipboard_status_compat(job_manager) if local else _default_clipboard_status(),
+                        "clipboard_inbox_count": len(job_manager.list_clipboard_inbox()) if (local and callable(getattr(job_manager, "list_clipboard_inbox", None))) else 0,
+                        "cart_summary": cart_summary_brief,
                         "interrupted_count": _get_interrupted_count_compat(job_manager) if local else 0,
                         "read_only": not local,
                         "desktop_shortcut_exists": local and _desktop_shortcut_exists(),
@@ -1205,8 +1358,160 @@ def make_handler(
                 self._send_json({"ok": True, **info})
                 return
 
-            if not local and path in ("/api/clipboard", "/api/channels", "/api/subscriptions"):
+            if not local and (
+                path in (
+                    "/api/clipboard", "/api/clipboard/inbox", "/api/channels",
+                    "/api/subscriptions", "/api/cart", "/api/cart/plans",
+                    "/api/thumbs/telegram", "/api/library/missing-episodes",
+                    "/api/habits", "/api/schedule", "/api/drop-folder",
+                    "/api/monitor/posts", "/api/saved-messages/sync", "/api/home/hub",
+                )
+                or path.startswith("/api/inspect")
+                or path.startswith("/api/demo")
+                or _JOB_DELIVERY_RE.match(path) is not None
+            ):
                 self._send_json({"ok": False, "error": "仅限本机访问"}, status=403)
+                return
+
+            if path == "/api/demo/status":
+                self._send_json(_get_v2_stores()["demo30"].sandbox_status())
+                return
+
+            m_demo_pg = _DEMO_PAGE_RE.match(path)
+            if m_demo_pg:
+                dsid = unquote(m_demo_pg.group(1))
+                pidx = int(m_demo_pg.group(2))
+                raw_jpg = _get_v2_stores()["demo30"].read_demo_page_bytes(dsid, pidx)
+                if raw_jpg is None:
+                    self._send_json({"ok": False, "error": "示例页不存在或已退出示例模式"}, status=404)
+                    return
+                self._send_bytes(raw_jpg, "image/jpeg", status=HTTPStatus.OK, cache_control="no-store", head_only=head_only)
+                return
+
+            if path == "/api/habits":
+                chat_q = (qs.get("chat") or [""])[0].strip()
+                self._send_json({"ok": True, "rules": _get_v2_stores()["habits"].list_rules(chat_key=chat_q)})
+                return
+
+            if path == "/api/schedule":
+                getter = getattr(job_manager, "get_schedule_config", None)
+                sc = getter() if callable(getter) else {"enabled": False, "paused": False}
+                self._send_json({"ok": True, "schedule": sc})
+                return
+
+            if path == "/api/drop-folder":
+                self._send_json({"ok": True, **_get_v2_stores()["drop_folder"].status()})
+                return
+
+            if path == "/api/monitor/posts":
+                self._send_json({"ok": True, "watched": _get_v2_stores()["post_monitor"].list_watched()})
+                return
+
+            if path == "/api/saved-messages/sync":
+                sync = _get_v2_stores()["saved_sync"]
+                self._send_json({"ok": True, "cursor": sync.get_cursor(), "items": sync.list_items()})
+                return
+
+            if path == "/api/home/hub":
+                lib = _get_library()
+                all_comics = lib.list_comics(limit=120)
+                continue_reading = [
+                    {**c.to_dict(include_media=False), "last_read_page": int(getattr(c, "last_read_page", 0) or 1)}
+                    for c in all_comics
+                    if not c.is_cover_only
+                ][:4]
+                needs_attention = [
+                    j for j in job_manager.list_jobs()
+                    if j.get("status") in ("interrupted", "error", "stopped_quota")
+                ][:5]
+                sync_cursor = _get_v2_stores()["saved_sync"].get_cursor()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "continue_reading": continue_reading,
+                        "needs_attention": needs_attention,
+                        "saved_pending_count": sync_cursor["pending_count"],
+                        "has_active_jobs": any(j.get("status") in ("queued", "running") for j in job_manager.list_jobs()),
+                    }
+                )
+                return
+
+            m_deliv = _JOB_DELIVERY_RE.match(path)
+            if m_deliv:
+                jid = unquote(m_deliv.group(1))
+                getter = getattr(job_manager, "get_job_delivery", None)
+                deliv = getter(jid) if callable(getter) else None
+                if deliv is None:
+                    self._send_json({"ok": False, "error": "未找到该任务"}, status=404)
+                    return
+                self._send_json({"ok": True, "delivery": deliv})
+                return
+
+            if path == "/api/cart":
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                summary = _get_v2_stores()["cart"].get_summary(out_dir)
+                self._send_json({"ok": True, **summary})
+                return
+
+            if path == "/api/cart/plans":
+                plans = _get_v2_stores()["cart"].list_plans()
+                self._send_json({"ok": True, "plans": plans})
+                return
+
+            if path == "/api/clipboard/inbox":
+                inbox = job_manager.list_clipboard_inbox() if callable(getattr(job_manager, "list_clipboard_inbox", None)) else []
+                self._send_json({"ok": True, "items": inbox})
+                return
+
+            if path == "/api/library/missing-episodes":
+                lib = _get_library()
+                report = analyze_local_missing_episodes(lib)
+                self._send_json({"ok": True, **report})
+                return
+
+            m_insp = _INSPECT_GET_RE.match(path)
+            if m_insp:
+                sid = m_insp.group(1)
+                snap = _get_v2_stores()["snapshots"].get(sid)
+                if not snap:
+                    self._send_json({"ok": False, "error": "未找到该解析快照或已过期，请重新解析。"}, status=404)
+                    return
+                self._send_json({"ok": True, "snapshot": snap})
+                return
+
+            if path == "/api/thumbs/telegram":
+                chat_q = (qs.get("chat") or [""])[0].strip()
+                msg_q = (qs.get("msg_id") or ["0"])[0].strip()
+                origin_q = (qs.get("origin") or ["main_post"])[0].strip()
+                anchor_q = (qs.get("anchor") or ["0"])[0].strip()
+                priv_q = (qs.get("private") or ["0"])[0].strip() in ("1", "true", "yes")
+                if not chat_q or not msg_q.isdigit():
+                    self._send_json({"ok": False, "error": "无效缩略图参数"}, status=400)
+                    return
+                cfg = _merge_config_defaults(config_store.get())
+                tcache: ThumbnailCache = _get_v2_stores()["thumbs"]
+                raw_bytes, mime = tcache.fetch_telegram_hd_thumb(
+                    project_root=project_root,
+                    chat=chat_q,
+                    msg_id=int(msg_q),
+                    is_private=priv_q,
+                    anchor_post_id=int(anchor_q) if anchor_q.isdigit() else 0,
+                    origin=origin_q,
+                    api_id=str(cfg.get("telethon_api_id") or ""),
+                    api_hash=str(cfg.get("telethon_api_hash") or ""),
+                    proxy=str(cfg.get("proxy") or ""),
+                )
+                if not raw_bytes:
+                    self._send_bytes(b"", "image/jpeg", status=HTTPStatus.NOT_FOUND, head_only=head_only)
+                    return
+                self._send_bytes(
+                    raw_bytes,
+                    mime or "image/jpeg",
+                    status=HTTPStatus.OK,
+                    cache_control="private, max-age=3600",
+                    head_only=head_only,
+                )
                 return
 
             if path == "/api/subscriptions":
@@ -1215,7 +1520,15 @@ def make_handler(
                 return
 
             if path == "/api/clipboard":
-                self._send_json(_get_clipboard_status_compat(job_manager))
+                clip = _get_clipboard_status_compat(job_manager)
+                inbox_cnt = len(job_manager.list_clipboard_inbox()) if callable(getattr(job_manager, "list_clipboard_inbox", None)) else 0
+                self._send_json(
+                    {
+                        **clip,
+                        "inbox_count": inbox_cnt,
+                        "clipboard": {**clip, "inbox_count": inbox_cnt},
+                    }
+                )
                 return
 
             if path == "/api/channels":
@@ -1229,6 +1542,17 @@ def make_handler(
                 try:
                     channels = list_fn(project_root, proxy_val)
                 except Exception as exc:
+                    if _is_missing_tdl_exc(exc):
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "missing_tdl": True,
+                                "not_logged_in": True,
+                                "error": str(exc),
+                            },
+                            status=400,
+                        )
+                        return
                     if _is_not_logged_in_exc(exc):
                         self._send_json(
                             {
@@ -1392,6 +1716,14 @@ def make_handler(
                         "ok": True,
                         "comic": rec.to_dict(),
                         "recommended_mode": recommended_mode,
+                        "reading_progress": lib.get_reading_progress(comic_id),
+                        "reader_context": {
+                            "comic_id": rec.id,
+                            "work_id": rec.id,
+                            "title": rec.title,
+                            "source_url": rec.source_url,
+                            "cbz_path": rec.cbz_path if local else "",
+                        },
                         "total": len(pages_payload),
                         "pages": pages_payload,
                     }
@@ -1455,7 +1787,17 @@ def make_handler(
                 )
                 return
 
-            m_file = _COMIC_FILE_RE.match(path)
+            m_prog = _COMIC_PROGRESS_RE.match(path)
+            if m_prog:
+                comic_id = unquote(m_prog.group(1))
+                lib = _get_library()
+                rec = self._local_record(lib, comic_id)
+                if not rec:
+                    return
+                self._send_json({"ok": True, "progress": lib.get_reading_progress(comic_id)})
+                return
+
+            m_file = _COMIC_FILE_RE.match(path) or _COMIC_VIDEO_RE.match(path)
             if m_file:
                 comic_id = unquote(m_file.group(1))
                 file_index = int(m_file.group(2))
@@ -1507,6 +1849,11 @@ def make_handler(
                 file_index = int(m_novel.group(2))
                 max_chars_raw = (qs.get("max_chars") or [""])[0].strip()
                 max_chars = int(max_chars_raw) if max_chars_raw.isdigit() and int(max_chars_raw) > 0 else 200000
+                offset_raw = (qs.get("offset") or [""])[0].strip()
+                limit_raw = (qs.get("limit") or [""])[0].strip()
+                encoding_raw = (qs.get("encoding") or [""])[0].strip()
+                offset_val = int(offset_raw) if offset_raw.isdigit() else 0
+                limit_val = int(limit_raw) if limit_raw.isdigit() and int(limit_raw) > 0 else None
                 chapter_raw = (qs.get("chapter") or [""])[0].strip()
                 chapter_index = 0
                 if chapter_raw:
@@ -1546,6 +1893,9 @@ def make_handler(
                     file_index,
                     max_chars=max_chars,
                     chapter_index=chapter_index,
+                    offset=offset_val,
+                    limit=limit_val,
+                    encoding_override=encoding_raw,
                 )
                 if novel_data is None:
                     if selected_ext == ".epub":
@@ -1680,7 +2030,12 @@ def make_handler(
                 return
 
             if path == "/api/config":
+                prev_proxy = str(config_store.get().get("proxy") or "")
                 updated = _merge_config_defaults(config_store.update(body))
+                if str(updated.get("proxy") or "") != prev_proxy:
+                    invalidate_tdl_session_cache()
+                upd_live = getattr(job_manager, "update_live_quota", None)
+                live_quota_reason = upd_live() if callable(upd_live) else None
                 lan = _build_lan_info(self.server.server_address)
                 self._send_json(
                     {
@@ -1688,6 +2043,8 @@ def make_handler(
                         "config": updated,
                         "lan": lan,
                         "quota": _get_quota_status_compat(job_manager, config_store),
+                        "live_quota_triggered": bool(live_quota_reason),
+                        "live_quota_reason": live_quota_reason or "",
                         "restart_required_for_lan": lan["restart_required"],
                     }
                 )
@@ -1708,6 +2065,7 @@ def make_handler(
                 mode = str(body.get("mode") or "qr")
                 proxy_val = str(body.get("proxy") or config_store.get().get("proxy") or "")
                 try:
+                    invalidate_tdl_session_cache()
                     launch_tdl_login_terminal(project_root, proxy_val, mode=mode)
                     self._send_json({"ok": True, "message": "已弹出登录终端窗口，请按窗口提示完成登录。"})
                 except Exception as exc:
@@ -1716,8 +2074,18 @@ def make_handler(
 
             if path == "/api/login/tdl/verify":
                 proxy_val = str(body.get("proxy") or config_store.get().get("proxy") or "")
-                ok, msg = verify_tdl_session(project_root, proxy_val)
-                self._send_json({"ok": ok, "message": msg, "tdl_logged_in": ok})
+                force_probe = bool(body.get("force", True))
+                ok, msg = verify_tdl_session(project_root, proxy_val, force=force_probe)
+                st_now, st_det = tdl_login_status_detail(project_root, proxy_val)
+                self._send_json(
+                    {
+                        "ok": ok,
+                        "message": msg,
+                        "tdl_logged_in": ok,
+                        "tdl_login_state": st_now,
+                        "tdl_login_detail": st_det or msg,
+                    }
+                )
                 return
 
             if path == "/api/login/telethon":
@@ -1733,25 +2101,49 @@ def make_handler(
                 self._send_json({"ok": True, "message": "已弹出 Telethon 登录窗口，请按提示输入手机号和验证码。"})
                 return
 
+            if path in ("/api/jobs/check-duplicates", "/api/jobs"):
+                try:
+                    batch = inspect_links(str(body.get("links") or ""),
+                                          batch_limit=PASTE_LIMIT if body.get("preview") else 5000)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                links = batch.links
+
             if path == "/api/jobs/check-duplicates":
-                raw_text = str(body.get("links") or "")
-                links = extract_links_from_text(raw_text)
                 lib = _get_library()
+                busy = _busy_sources()
+                rows = []
                 duplicates: List[Dict[str, Any]] = []
                 records = lib.find_sources([(ln.chat, ln.post_id) for ln in links])
-                for ln in links:
-                    if ln.chat and ln.post_id:
-                        existing = records.get((ln.chat.lower(), ln.post_id))
-                        if existing and lib.available_source(existing, allow_metadata=True):
+                for line, ln in zip(batch.lines, links):
+                    if ln.comment_id:
+                        existing = lib.has_downloaded_comment(ln.chat, ln.post_id, int(ln.comment_id))
+                    else:
+                        existing = records.get(ln.post_key)
+                    stored = bool(existing and lib.available_source(existing))
+                    if body.get("preview"):
+                        rows.append({
+                            "line": line, "url": ln.canonical_url, "chat": ln.chat,
+                            "post": ln.post_id, "comment": ln.comment_id, "topic": ln.topic_id,
+                            "kind": "article" if ln.is_telegraph else "saved" if ln.is_saved_direct
+                            else "private" if ln.is_private else "public",
+                            "active": ln.dedup_key in busy, "stored": stored,
+                        })
+                    if existing and (stored or (not body.get("preview") and lib.available_source(existing, allow_metadata=True))):
+                        if not body.get("preview") or len(duplicates) < 2:
                             duplicates.append(
                                 {
                                     "url": ln.canonical_url,
                                     "chat": ln.chat,
                                     "post_id": ln.post_id,
+                                    "comment_id": ln.comment_id,
                                     "comic": existing.to_dict(),
                                 }
                             )
-                self._send_json({"ok": True, "total_links": len(links), "duplicates": duplicates})
+                self._send_json({"ok": True, "total_links": len(links), "duplicates": duplicates,
+                                 "rows": rows, "repeats": batch.repeats, "invalid": batch.invalid,
+                                 "clipped": batch.clipped, "warnings": batch.warnings})
                 return
 
             if path == "/api/clipboard":
@@ -1763,8 +2155,72 @@ def make_handler(
                     )
                     return
 
+                if "mode" in body:
+                    mode_val = str(body.get("mode") or "direct").strip().lower()
+                    if mode_val in ("direct", "cart"):
+                        config_store.update({"clipboard_mode": mode_val})
+                        if "enabled" not in body and not body.get("action"):
+                            self._send_json(
+                                {
+                                    "ok": True,
+                                    "mode": mode_val,
+                                    "clipboard": _get_clipboard_status_compat(job_manager),
+                                    "message": "剪贴板监听已切换为「解析进待选清单」模式" if mode_val == "cart" else "剪贴板监听已切换为「直接加入队列」模式",
+                                }
+                            )
+                            return
+
                 action = str(body.get("action") or "").strip().lower()
-                if action == "clear":
+                if "ignore_own_links" in body and callable(getattr(watcher, "set_ignore_own_links", None)):
+                    watcher.set_ignore_own_links(bool(body.get("ignore_own_links")))
+
+                def _clip_payload(message: str) -> Dict[str, Any]:
+                    st = _get_clipboard_status_compat(job_manager)
+                    inbox_cnt = len(job_manager.list_clipboard_inbox()) if callable(getattr(job_manager, "list_clipboard_inbox", None)) else 0
+                    st_full = {**st, "inbox_count": inbox_cnt}
+                    return {"ok": True, **st_full, "clipboard": st_full, "message": message}
+
+                if action == "register_own_copy":
+                    txt = str(body.get("text") or "").strip()
+                    reg_fn = getattr(watcher, "register_own_copy", None)
+                    if callable(reg_fn) and txt:
+                        reg_fn(txt)
+                    self._send_json(_clip_payload("已登记本应用复制内容，自动忽略回环捕获"))
+                    return
+                if action == "pause":
+                    pause_fn = getattr(watcher, "pause", None)
+                    if callable(pause_fn):
+                        pause_fn()
+                    self._send_json(_clip_payload("已暂停剪贴板捕获（保留已去重记录，随时可恢复）"))
+                    return
+                if action == "resume":
+                    resume_fn = getattr(watcher, "resume", None)
+                    if callable(resume_fn):
+                        resume_fn()
+                    self._send_json(_clip_payload("已恢复剪贴板捕获"))
+                    return
+                if action == "toggle":
+                    cur = _get_clipboard_status_compat(job_manager)
+                    if cur.get("enabled"):
+                        if cur.get("paused") and callable(getattr(watcher, "resume", None)):
+                            watcher.resume()
+                            self._send_json(_clip_payload("已恢复剪贴板自动监听"))
+                        elif callable(getattr(watcher, "stop", None)):
+                            watcher.stop()
+                            self._send_json(_clip_payload("已关闭剪贴板自动监听"))
+                        else:
+                            self._send_json(_clip_payload("已更新剪贴板状态"))
+                    else:
+                        if callable(getattr(watcher, "start", None)):
+                            watcher.start()
+                        self._send_json(_clip_payload("已开启剪贴板自动监听"))
+                    return
+                if action == "clear_inbox":
+                    if callable(getattr(job_manager, "clear_clipboard_inbox", None)):
+                        job_manager.clear_clipboard_inbox()
+                    self._send_json({**_clip_payload("已清空剪贴板待选收件箱"), "items": []})
+                    return
+                if action in ("clear", "clear_seen"):
                     clear_fn = getattr(watcher, "clear_seen", None)
                     if callable(clear_fn):
                         try:
@@ -1772,13 +2228,7 @@ def make_handler(
                         except Exception as exc:
                             self._send_json({"ok": False, "error": f"清空剪贴板记录失败：{exc}"}, status=500)
                             return
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "clipboard": _get_clipboard_status_compat(job_manager),
-                            "message": "已清空剪贴板已捕获链接记录",
-                        }
-                    )
+                    self._send_json(_clip_payload("已清空剪贴板已捕获链接记录"))
                     return
 
                 if "enabled" in body or action in ("start", "stop"):
@@ -1797,17 +2247,15 @@ def make_handler(
                     except Exception as exc:
                         self._send_json({"ok": False, "error": f"切换剪贴板监听失败：{exc}"}, status=500)
                         return
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "clipboard": _get_clipboard_status_compat(job_manager),
-                            "message": msg,
-                        }
-                    )
+                    self._send_json(_clip_payload(msg))
+                    return
+
+                if "ignore_own_links" in body:
+                    self._send_json(_clip_payload("已更新自复制回环忽略设置"))
                     return
 
                 self._send_json(
-                    {"ok": False, "error": "请提供 enabled (true/false) 或 action=\"clear\"。"},
+                    {"ok": False, "error": "请提供 enabled (true/false) 或 action (start/stop/pause/resume/clear_seen/clear_inbox)。"},
                     status=400,
                 )
                 return
@@ -1833,6 +2281,12 @@ def make_handler(
                     return
                 keyword = str(body.get("keyword") or "").strip()
                 media_filter = str(body.get("media_filter") or "all").strip().lower() or "all"
+                size_filter = str(body.get("size_filter") or "").strip().lower()
+                min_resolution = str(body.get("min_resolution") or "").strip()
+                date_from = body.get("date_from")
+                date_to = body.get("date_to")
+                min_size_mb = float(body["min_size_mb"]) if body.get("min_size_mb") not in (None, "") else None
+                max_size_mb = float(body["max_size_mb"]) if body.get("max_size_mb") not in (None, "") else None
                 cfg = _merge_config_defaults(config_store.get())
                 proxy_val = str(body.get("proxy") or cfg.get("proxy") or "")
                 lib = _get_library()
@@ -1848,6 +2302,12 @@ def make_handler(
                     "min_id": min_id,
                     "max_id": max_id,
                     "since_days": since_days,
+                    "date_from": date_from,
+                    "date_to": date_to,
+                    "size_filter": size_filter,
+                    "min_size_mb": min_size_mb,
+                    "max_size_mb": max_size_mb,
+                    "min_resolution": min_resolution,
                 }
                 try:
                     sig = inspect.signature(fetch_fn)
@@ -1862,6 +2322,9 @@ def make_handler(
                 try:
                     result = fetch_fn(project_root, chat, **call_kwargs)
                 except Exception as exc:
+                    if _is_missing_tdl_exc(exc):
+                        self._send_json({"ok": False, "missing_tdl": True, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
                     if _is_not_logged_in_exc(exc):
                         self._send_json(
                             {
@@ -1880,7 +2343,71 @@ def make_handler(
                 payload = dict(result) if isinstance(result, dict) else {"chat": chat, "posts": list(result or [])}
                 payload.setdefault("oldest_post_id", None)
                 payload.setdefault("has_more", False)
+                try:
+                    _get_v2_stores()["search_index"].upsert_posts(
+                        str(payload.get("chat") or chat),
+                        list(payload.get("posts") or []),
+                        is_private=bool(payload.get("is_private", False)),
+                    )
+                except Exception:
+                    pass
                 self._send_json({"ok": True, **payload})
+                return
+
+            if path == "/api/channels/range":
+                channels_mod = _get_channels_module()
+                range_fn = getattr(channels_mod, "fetch_channel_range", None) if channels_mod else None
+                if not callable(range_fn):
+                    self._send_json({"ok": False, "error": "范围拉取模块暂不可用。"}, status=503)
+                    return
+                chat = str(body.get("chat") or "").strip()
+                if not chat:
+                    self._send_json({"ok": False, "error": "请先选择或输入频道。"}, status=400)
+                    return
+                cfg = _merge_config_defaults(config_store.get())
+                proxy_val = str(body.get("proxy") or cfg.get("proxy") or "")
+                try:
+                    start_id = _parse_optional_int(body.get("start_id"), "start_id")
+                    end_id = _parse_optional_int(body.get("end_id"), "end_id")
+                    anchor_id = _parse_optional_int(body.get("anchor_id"), "anchor_id")
+                    count = _clamp_scan_limit(body.get("count"), default=30, maximum=200)
+                    res = range_fn(
+                        project_root,
+                        chat,
+                        mode=str(body.get("mode") or "id"),
+                        start_id=start_id,
+                        end_id=end_id,
+                        start_date=body.get("start_date"),
+                        end_date=body.get("end_date"),
+                        anchor_id=anchor_id,
+                        direction=str(body.get("direction") or "before"),
+                        count=count,
+                        media_filter=str(body.get("media_filter") or "all"),
+                        keyword=str(body.get("keyword") or ""),
+                        proxy=proxy_val,
+                        library=_get_library(),
+                    )
+                except Exception as exc:
+                    if _is_missing_tdl_exc(exc):
+                        self._send_json({"ok": False, "missing_tdl": True, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
+                    if _is_not_logged_in_exc(exc):
+                        self._send_json({"ok": False, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
+                    if isinstance(exc, ValueError):
+                        self._send_json({"ok": False, "error": str(exc)}, status=400)
+                        return
+                    self._send_json({"ok": False, "error": f"范围查询失败：{exc}"}, status=500)
+                    return
+                try:
+                    _get_v2_stores()["search_index"].upsert_posts(
+                        str(res.get("chat") or chat),
+                        list(res.get("posts") or []),
+                        is_private=bool(res.get("is_private", False)),
+                    )
+                except Exception:
+                    pass
+                self._send_json({"ok": True, **res})
                 return
 
             if path == "/api/subscriptions":
@@ -1904,14 +2431,30 @@ def make_handler(
                 else:
                     existing_sub = store.get_subscription(chat)
                     media_mode = str((existing_sub or {}).get("media_mode") or "all").strip().lower() or "all"
+                raw_kw = body.get("keywords")
+                kw_list = [str(x).strip() for x in (raw_kw.split(",") if isinstance(raw_kw, str) else (raw_kw or [])) if str(x).strip()] if raw_kw is not None else None
+                raw_ex = body.get("exclude_keywords")
+                ex_list = [str(x).strip() for x in (raw_ex.split(",") if isinstance(raw_ex, str) else (raw_ex or [])) if str(x).strip()] if raw_ex is not None else None
+                min_res = str(body.get("min_resolution") or "").strip().upper() if "min_resolution" in body else None
+                auto_act = str(body.get("auto_action") or "").strip().lower() if "auto_action" in body else None
                 try:
-                    sub = store.add_subscription(
-                        chat,
-                        title=title,
-                        default_category=default_category,
-                        media_mode=media_mode,
-                        last_seen_post_id=last_seen_post_id,
-                    )
+                    sub_kwargs: Dict[str, Any] = {
+                        "title": title,
+                        "default_category": default_category,
+                        "media_mode": media_mode,
+                        "last_seen_post_id": last_seen_post_id,
+                    }
+                    if kw_list is not None:
+                        sub_kwargs["keywords"] = kw_list
+                    if ex_list is not None:
+                        sub_kwargs["exclude_keywords"] = ex_list
+                    if min_res is not None:
+                        sub_kwargs["min_resolution"] = min_res
+                    if auto_act is not None:
+                        sub_kwargs["auto_action"] = auto_act
+                    if "paused" in body:
+                        sub_kwargs["paused"] = bool(body.get("paused"))
+                    sub = store.add_subscription(chat, **sub_kwargs)
                 except ValueError as exc:
                     self._send_json({"ok": False, "error": str(exc)}, status=400)
                     return
@@ -1922,6 +2465,27 @@ def make_handler(
                     {
                         "ok": True,
                         "subscription": sub,
+                        "subscriptions": store.list_subscriptions(),
+                    }
+                )
+                return
+
+            if path == "/api/subscriptions/toggle":
+                chat = str(body.get("chat") or "").strip()
+                if not chat:
+                    self._send_json({"ok": False, "error": "请指定要切换暂停状态的频道。"}, status=400)
+                    return
+                store = _get_subscription_store()
+                cur_sub = store.get_subscription(chat)
+                if cur_sub is None:
+                    self._send_json({"ok": False, "error": f"未找到订阅频道：{chat}"}, status=404)
+                    return
+                want_paused = bool(body["paused"]) if "paused" in body else (not bool(cur_sub.get("paused", False)))
+                updated = store.set_paused(chat, want_paused)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "subscription": updated,
                         "subscriptions": store.list_subscriptions(),
                     }
                 )
@@ -1954,6 +2518,9 @@ def make_handler(
                 cfg = _merge_config_defaults(config_store.get())
                 proxy_val = str(body.get("proxy") or cfg.get("proxy") or "")
                 advance_cursor = bool(body.get("advance_cursor", False))
+                read_only_flag = bool(body["read_only"]) if "read_only" in body else (not advance_cursor)
+                if read_only_flag:
+                    advance_cursor = False
                 lib = _get_library()
                 store = _get_subscription_store()
                 try:
@@ -1963,8 +2530,12 @@ def make_handler(
                         proxy=proxy_val,
                         library=lib,
                         advance_cursor=advance_cursor,
+                        read_only=read_only_flag,
                     )
                 except Exception as exc:
+                    if _is_missing_tdl_exc(exc):
+                        self._send_json({"ok": False, "missing_tdl": True, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
                     if _is_not_logged_in_exc(exc):
                         self._send_json(
                             {
@@ -2002,6 +2573,9 @@ def make_handler(
                 try:
                     result = scan_fn(project_root, limit=limit, proxy=proxy_val, library=lib)
                 except Exception as exc:
+                    if _is_missing_tdl_exc(exc):
+                        self._send_json({"ok": False, "missing_tdl": True, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
                     if _is_not_logged_in_exc(exc):
                         self._send_json(
                             {
@@ -2018,6 +2592,29 @@ def make_handler(
                     self._send_json({"ok": False, "error": f"扫描 Telegram 收藏夹失败：{exc}"}, status=500)
                     return
                 payload = dict(result) if isinstance(result, dict) else {"items": list(result or [])}
+                raw_items = list(payload.get("items") or [])
+                normalized_saved: List[Dict[str, Any]] = []
+                for it in raw_items:
+                    row = dict(it)
+                    row.setdefault("forward_source", None)
+                    row.setdefault("cannot_trace_source", bool(row.get("is_direct_saved") and not row.get("forward_source")))
+                    row.setdefault(
+                        "untraceable_reason",
+                        "收藏夹直存媒体无原帖出处，仅可处理收藏夹内原件" if row["cannot_trace_source"] else "",
+                    )
+                    normalized_saved.append(row)
+                payload["items"] = normalized_saved
+                if bool(body.get("sync_cursor", True)):
+                    try:
+                        sync_res = _get_v2_stores()["saved_sync"].ingest_scan_results(normalized_saved)
+                        payload["sync"] = {
+                            "new_count": len(sync_res.get("new_items") or []),
+                            "edited_count": len(sync_res.get("edited_items") or []),
+                            "skipped_duplicate": int(sync_res.get("skipped_duplicate") or 0),
+                            "last_scanned_msg_id": int(sync_res.get("last_scanned_msg_id") or 0),
+                        }
+                    except Exception:
+                        pass
                 self._send_json({"ok": True, **payload})
                 return
 
@@ -2126,8 +2723,17 @@ def make_handler(
                 return
 
             if path == "/api/jobs":
-                raw_text = str(body.get("links") or "")
-                links = extract_links_from_text(raw_text)
+                profile = str(body.get("batch_profile") or "")
+                if profile and profile not in BATCH_PROFILES:
+                    self._send_json({"ok": False, "error": "未知下载方案。"}, status=400)
+                    return
+                if body.get("preview"):
+                    selected = body.get("selected")
+                    if (not isinstance(selected, list) or not selected or len(selected) > len(links)
+                            or any(type(i) is not int or not 0 <= i < len(links) for i in selected)):
+                        self._send_json({"ok": False, "error": "请重新预览并勾选要下载的帖子。"}, status=400)
+                        return
+                    links = [links[i] for i in sorted(set(selected))]
                 if not links:
                     self._send_json(
                         {
@@ -2190,31 +2796,61 @@ def make_handler(
                             pass
                     else:
                         patch[k] = v
-                if patch:
+                if patch and not profile:
                     config_store.update(patch)
 
+                requested = len(links)
                 custom_title = str(body.get("custom_title") or "").strip() if len(links) == 1 else ""
                 category_override = str(body.get("category_override") or "").strip()
                 force_redownload = bool(body.get("force_redownload", False))
 
                 overrides: Dict[str, Any] = dict(patch)
+                if profile:
+                    overrides.update(BATCH_PROFILES[profile])
+                if body.get("preview"):
+                    busy = _busy_sources()
+                    links = [ln for ln in links if ln.dedup_key not in busy]
+                    if not force_redownload and patch.get("skip_downloaded", config_store.get().get("skip_downloaded", True)):
+                        lib = _get_library()
+                        existing = lib.find_sources([ln.post_key for ln in links])
+                        filtered_links = []
+                        for ln in links:
+                            if ln.comment_id:
+                                if lib.has_downloaded_comment(ln.chat, ln.post_id, int(ln.comment_id)):
+                                    continue
+                                filtered_links.append(ln)
+                            else:
+                                if ln.post_key in existing and lib.available_source(existing[ln.post_key]):
+                                    continue
+                                filtered_links.append(ln)
+                        links = filtered_links
+                    if callable(getattr(job_manager, "active_source_keys", None)):
+                        overrides["skip_active"] = True
                 if custom_title:
                     overrides["custom_title"] = custom_title
                 if category_override and category_override not in ("auto", "自动", "自动智能分类"):
                     overrides["category_override"] = category_override
                 if force_redownload:
                     overrides["force_redownload"] = True
+                idem_key = str(body.get("idempotency_key") or "").strip()
+                if idem_key:
+                    overrides["idempotency_key"] = idem_key
                 enqueue_many = getattr(job_manager, "enqueue_many", None)
-                if callable(enqueue_many):
-                    queued = enqueue_many(links, overrides=overrides)
-                else:
-                    queued = [job_manager.enqueue(ln, overrides=overrides) for ln in links]
+                try:
+                    if callable(enqueue_many):
+                        queued = enqueue_many(links, overrides=overrides)
+                    else:
+                        queued = [job_manager.enqueue(ln, overrides=overrides) for ln in links]
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"任务入队持久化失败（草稿已保留）：{exc}"}, status=500)
+                    return
                 created = [job.to_dict() for job in queued]
 
                 self._send_json(
                     {
                         "ok": True,
                         "count": len(created),
+                        "skipped": requested - len(created),
                         "jobs": created,
                         "quota": _get_quota_status_compat(job_manager, config_store),
                     }
@@ -2444,6 +3080,1191 @@ def make_handler(
                     self._send_json({"ok": False, "error": "漫画不存在"}, status=404)
                     return
                 self._send_json({"ok": True, "deleted": True, "id": comic_id, "delete_files": delete_files})
+                return
+
+            # ------------------------------------------------------------------
+            # v2 Visual Resource Browser APIs (Inspector, Cart, Search, Import, Missing Episodes)
+            # ------------------------------------------------------------------
+
+            if path == "/api/inspect":
+                raw_url = str(body.get("url") or "").strip()
+                demo = bool(body.get("demo", False))
+                if not raw_url and not demo:
+                    self._send_json({"ok": False, "error": "请输入要解析的 Telegram / Telegraph 链接。"}, status=400)
+                    return
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                stores = _get_v2_stores()
+                req_scope = str(body.get("scope") or "").strip() or None
+                sel_senders = body.get("selected_senders") if isinstance(body.get("selected_senders"), list) else None
+                inc_cover = bool(body.get("include_cover_with_comments", False))
+                raw_cursor = body.get("resume_cursor")
+                try:
+                    resume_cursor = int(raw_cursor) if raw_cursor not in (None, "", 0, "0") else None
+                except (TypeError, ValueError):
+                    resume_cursor = None
+                try:
+                    snap = inspect_resource_link(
+                        raw_url or "trial://qingkong",
+                        project_root=project_root,
+                        output_dir=out_dir,
+                        proxy=str(body.get("proxy") or cfg.get("proxy") or ""),
+                        engine=str(body.get("engine") or cfg.get("engine") or "auto"),
+                        telethon_api_id=str(cfg.get("telethon_api_id") or ""),
+                        telethon_api_hash=str(cfg.get("telethon_api_hash") or ""),
+                        classification_mode=str(cfg.get("classification_mode") or "smart"),
+                        library=_get_library(),
+                        snapshot_store=stores["snapshots"],
+                        media_stats_store=stores["media_stats"],
+                        thumb_cache=stores["thumbs"],
+                        requested_scope=req_scope,
+                        selected_senders=sel_senders,
+                        include_cover_with_comments=inc_cover,
+                        resume_cursor=resume_cursor,
+                        demo=demo,
+                    )
+                except Exception as exc:
+                    if _is_missing_tdl_exc(exc):
+                        self._send_json({"ok": False, "missing_tdl": True, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
+                    if _is_not_logged_in_exc(exc):
+                        self._send_json({"ok": False, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
+                    if isinstance(exc, ValueError):
+                        self._send_json({"ok": False, "error": str(exc)}, status=400)
+                        return
+                    self._send_json({"ok": False, "error": f"在线解析失败：{exc}"}, status=500)
+                    return
+                self._send_json({"ok": True, "snapshot": snap})
+                return
+
+            if path == "/api/inspect/batch":
+                raw_text = str(body.get("text") or "")
+                raw_urls = body.get("urls") if isinstance(body.get("urls"), list) else []
+                retry_url = str(body.get("retry_url") or "").strip()
+                if retry_url and not raw_text and not raw_urls:
+                    raw_text = retry_url
+                if raw_urls and not raw_text:
+                    raw_text = "\n".join(str(u) for u in raw_urls if str(u).strip())
+                if not raw_text.strip():
+                    self._send_json({"ok": False, "error": "请粘贴至少 1 条链接或包含链接的文本。"}, status=400)
+                    return
+
+                max_range = max(1, min(200, int(body.get("max_range_expand") or 200)))
+                budget = max(1, min(200, int(body.get("budget") or 50)))
+                source_file = str(body.get("source_file") or "")
+
+                cfg = _merge_config_defaults(config_store.get())
+                proxy_val = str(body.get("proxy") or cfg.get("proxy") or "")
+                tdl_st = tdl_login_state(project_root, proxy_val)
+                tdl_logged_in = (tdl_st == "logged_in")
+
+                candidates: List[Dict[str, Any]] = []
+                errors: List[Dict[str, Any]] = []
+                seen_keys: Dict[str, int] = {}
+                range_capped = False
+                range_cap_note = ""
+                budget_stopped = False
+                budget_reason = ""
+                total_raw = 0
+                dup_count = 0
+                needs_login_count = 0
+
+                # Extract line-by-line so invalid fragments keep exact line numbers without dropping valid links!
+                for line_no, raw_line in enumerate(raw_text.splitlines(), 1):
+                    s = raw_line.strip()
+                    if not s or s.startswith(("#", "//", ";")):
+                        continue
+                    total_raw += 1
+                    batch_line = inspect_links(s, max_expand=max_range)
+                    if batch_line.clipped > 0:
+                        range_capped = True
+                        range_cap_note = (
+                            f"第 {line_no} 行区间展开已达安全上限 {max_range} 条（超出 {batch_line.clipped} 条已截断提示，绝不静默丢弃）。"
+                        )
+                    if not batch_line.links:
+                        errors.append(
+                            {
+                                "line": line_no,
+                                "source_file": source_file,
+                                "raw": s[:200],
+                                "reason": "未识别有效 Telegram / Telegraph 链接（已保留其余有效链接）",
+                            }
+                        )
+                        continue
+                    for ln in batch_line.links:
+                        dedup_id = f"{'tg' if not ln.is_telegraph else 'tl'}:{ln.chat.lower()}:{ln.post_id}:{ln.comment_id or 0}:{'s' if ln.is_single else 'f'}"
+                        if dedup_id in seen_keys:
+                            dup_count += 1
+                            candidates.append(
+                                {
+                                    "url": ln.canonical_url,
+                                    "canonical_url": ln.canonical_url,
+                                    "source_line": line_no,
+                                    "source_file": source_file,
+                                    "chat": ln.chat,
+                                    "post_id": ln.post_id,
+                                    "is_private": bool(ln.is_private),
+                                    "is_telegraph": bool(ln.is_telegraph),
+                                    "status": "duplicate",
+                                    "duplicate_reason": f"与第 {seen_keys[dedup_id]} 行重复",
+                                    "title": ln.canonical_url,
+                                }
+                            )
+                            continue
+                        unique_so_far = len(seen_keys)
+                        if unique_so_far >= budget:
+                            budget_stopped = True
+                            budget_reason = f"单批预检已达到请求预算上限（{budget} 条），已明确停止并保留前 {budget} 条；可分批继续。"
+                            break
+                        seen_keys[dedup_id] = line_no
+                        needs_login = (not ln.is_telegraph) and (not tdl_logged_in)
+                        if needs_login:
+                            needs_login_count += 1
+                        candidates.append(
+                            {
+                                "url": ln.canonical_url,
+                                "canonical_url": ln.canonical_url,
+                                "source_line": line_no,
+                                "source_file": source_file,
+                                "chat": ln.chat,
+                                "post_id": ln.post_id,
+                                "is_private": bool(ln.is_private),
+                                "is_telegraph": bool(ln.is_telegraph),
+                                "status": "needs_login" if needs_login else "ready",
+                                "duplicate_reason": "",
+                                "error": "需要先登录 Telegram 后再在线解析该链接（私密链接绝不外发搜索）" if needs_login else "",
+                                "title": f"{'私有频道 ' if ln.is_private else ''}{ln.chat} #{ln.post_id}" if not ln.is_telegraph else ln.canonical_url,
+                            }
+                        )
+                    if budget_stopped:
+                        break
+
+                ready_or_login = [c for c in candidates if c["status"] in ("ready", "needs_login")]
+                self._send_json(
+                    {
+                        "ok": True,
+                        "candidates": candidates,
+                        "errors": errors,
+                        "counts": {
+                            "candidates": len(ready_or_login),
+                            "duplicates": dup_count,
+                            "invalid": len(errors),
+                            "needs_login": needs_login_count,
+                            "total_raw": total_raw,
+                        },
+                        "budget_stopped": budget_stopped,
+                        "budget_reason": budget_reason,
+                        "range_capped": range_capped,
+                        "range_cap_note": range_cap_note,
+                        "private_forwarded_to_search": False,
+                    }
+                )
+                return
+
+            if path == "/api/inspect/scope":
+                sid = str(body.get("snapshot_id") or "").strip()
+                scope = str(body.get("scope") or "").strip()
+                stores = _get_v2_stores()
+                snap = stores["snapshots"].get(sid)
+                if not snap:
+                    self._send_json({"ok": False, "error": "解析快照不存在或已过期，请重新解析。"}, status=404)
+                    return
+                if scope and scope not in VALID_DOWNLOAD_SCOPES:
+                    self._send_json({"ok": False, "error": f"不支持的下载范围：{scope}"}, status=400)
+                    return
+                inc_cover_flag = bool(body.get("include_cover_with_comments", False))
+                selection = compute_scope_selection(
+                    snap.get("items") or [],
+                    scope=scope or str(snap.get("default_scope") or "post_and_comments"),
+                    target_post_id=int(snap.get("post_id") or 0),
+                    target_comment_id=snap.get("comment_id"),
+                    selected_senders=body.get("selected_senders") if isinstance(body.get("selected_senders"), list) else None,
+                    custom_item_ids=body.get("selected_item_ids") if isinstance(body.get("selected_item_ids"), list) else None,
+                    include_downloaded=bool(body.get("include_downloaded", False)),
+                    include_duplicates=bool(body.get("include_duplicates", False)),
+                    include_suspected_ads=bool(body.get("include_suspected_ads", False)),
+                    include_cover_with_comments=inc_cover_flag,
+                    include_external_articles=bool(body.get("include_external_articles", False)),
+                )
+                conf_sum = build_confirmation_summary(
+                    snap.get("items") or [],
+                    selection.get("selected_item_ids") or [],
+                    scope=str(selection.get("scope") or ""),
+                    include_cover=inc_cover_flag,
+                )
+                self._send_json({"ok": True, "snapshot_id": sid, "selection": selection, "confirmation_summary": conf_sum})
+                return
+
+            if path == "/api/inspect/direct-download":
+                sid = str(body.get("snapshot_id") or "").strip()
+                selected_ids = body.get("selected_item_ids")
+                if not sid or not isinstance(selected_ids, list) or not selected_ids:
+                    self._send_json({"ok": False, "error": "请先勾选至少 1 个文件再下载。"}, status=400)
+                    return
+                stores = _get_v2_stores()
+                snap = stores["snapshots"].get(sid)
+                if not snap:
+                    self._send_json({"ok": False, "error": "解析快照不存在，请重新解析后再确认下载。"}, status=404)
+                    return
+                if snap.get("is_demo"):
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "is_demo": True,
+                            "error": "当前为免登录演示预览数据；可点击「加入待下载」体验清单流程，或登录 Telegram 后解析真实链接下载。",
+                        },
+                        status=400,
+                    )
+                    return
+                scope = str(body.get("scope") or "custom_files")
+                scope_override = str(body.get("scope_override") or "").strip()
+                confirm_main_only = bool(body.get("confirm_main_only", False))
+                follow_sequels = bool(body.get("follow_sequels", False))
+                selected_sequel_urls = body.get("selected_sequel_urls") if isinstance(body.get("selected_sequel_urls"), list) else []
+                # T01 guard: unverified comments require explicit scope_override="main_only" + confirm_main_only=true!
+                if (
+                    snap.get("scope_verified") is False
+                    and not (scope_override == "main_only" or confirm_main_only)
+                    and not any(
+                        str(it.get("origin") or "") == "comment"
+                        for it in (snap.get("items") or [])
+                        if str(it.get("item_id") or "") in {str(x) for x in selected_ids}
+                    )
+                    and scope in ("post_and_comments", "main_post", "")
+                ):
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "requires_main_only_confirm": True,
+                            "scope_verified": False,
+                            "error": str(snap.get("unverified_headline") or "评论区未核实") + "。请先重试评论，或显式确认「仅存主帖」。",
+                        },
+                        status=400,
+                    )
+                    return
+                custom_title = str(body.get("custom_title") or "").strip()
+                category_override = str(body.get("category_override") or "").strip()
+                manifest = build_locked_manifest(
+                    snap,
+                    selected_ids,
+                    scope=scope,
+                    scope_override=scope_override,
+                    confirm_main_only=confirm_main_only,
+                    follow_sequels=follow_sequels,
+                    selected_sequel_urls=selected_sequel_urls,
+                    custom_title=custom_title,
+                    category_override=category_override,
+                )
+                if not manifest["items"]:
+                    self._send_json({"ok": False, "error": "所选文件不在当前锁定快照中，请重新核对。"}, status=400)
+                    return
+                link = parse_any_link(str(snap.get("canonical_url") or ""))
+                if link is None:
+                    self._send_json({"ok": False, "error": "链接格式无效。"}, status=400)
+                    return
+                overrides: Dict[str, Any] = {
+                    "locked_manifest": manifest,
+                    "scope": manifest["scope"],
+                    "manifest_hash": manifest["manifest_hash"],
+                    "force_redownload": True,
+                }
+                if custom_title:
+                    overrides["custom_title"] = custom_title
+                elif snap.get("title"):
+                    overrides["custom_title"] = str(snap["title"])
+                if category_override and category_override not in ("auto", "自动", "自动智能分类"):
+                    overrides["category_override"] = category_override
+                profile = str(body.get("batch_profile") or "")
+                if profile and profile in BATCH_PROFILES:
+                    overrides.update(BATCH_PROFILES[profile])
+                job = job_manager.enqueue(link, overrides=overrides)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "job": job.to_dict(),
+                        "locked_count": len(manifest["items"]),
+                        "manifest_hash": manifest["manifest_hash"],
+                    }
+                )
+                return
+
+            if path == "/api/cart/add":
+                sid = str(body.get("snapshot_id") or "").strip()
+                selected_ids = body.get("selected_item_ids")
+                stores = _get_v2_stores()
+                snap = stores["snapshots"].get(sid) if sid else (body.get("snapshot") if isinstance(body.get("snapshot"), dict) else None)
+                if not snap:
+                    self._send_json({"ok": False, "error": "未找到解析快照，请重新解析后再加入待下载清单。"}, status=404)
+                    return
+                if not isinstance(selected_ids, list) or not selected_ids:
+                    selected_ids = list((snap.get("selection") or {}).get("selected_item_ids") or [])
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                try:
+                    entry = stores["cart"].add_or_update(
+                        snap,
+                        selected_ids,
+                        scope=str(body.get("scope") or (snap.get("selection") or {}).get("scope") or "custom_files"),
+                        scope_override=str(body.get("scope_override") or "").strip(),
+                        confirm_main_only=bool(body.get("confirm_main_only", False)),
+                        follow_sequels=bool(body.get("follow_sequels", False)),
+                        selected_sequel_urls=body.get("selected_sequel_urls") if isinstance(body.get("selected_sequel_urls"), list) else (),
+                        custom_title=str(body.get("custom_title") or ""),
+                        category_override=str(body.get("category_override") or ""),
+                        checked=bool(body.get("checked", True)),
+                        cart_id=str(body.get("cart_id") or "") or None,
+                    )
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                summary = stores["cart"].get_summary(out_dir)
+                self._send_json({"ok": True, "entry": entry, "cart": summary})
+                return
+
+            if path == "/api/cart/undo":
+                stores = _get_v2_stores()
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                res = stores["cart"].undo_last()
+                self._send_json(
+                    {**res, "cart": stores["cart"].get_summary(out_dir)},
+                    status=200 if res.get("ok") else 400,
+                )
+                return
+
+            if path == "/api/cart/toggle":
+                stores = _get_v2_stores()
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                if body.get("all") is True:
+                    stores["cart"].toggle_all(bool(body.get("checked", True)))
+                else:
+                    cid = str(body.get("cart_id") or "").strip()
+                    if not cid:
+                        self._send_json({"ok": False, "error": "请指定 cart_id。"}, status=400)
+                        return
+                    stores["cart"].toggle_entry(cid, bool(body.get("checked", True)))
+                self._send_json({"ok": True, "cart": stores["cart"].get_summary(out_dir)})
+                return
+
+            if path == "/api/cart/remove":
+                stores = _get_v2_stores()
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                if body.get("all") is True:
+                    removed = stores["cart"].clear(checked_only=bool(body.get("checked_only", False)))
+                else:
+                    cid = str(body.get("cart_id") or "").strip()
+                    if not cid:
+                        self._send_json({"ok": False, "error": "请指定 cart_id。"}, status=400)
+                        return
+                    removed = 1 if stores["cart"].remove_entry(cid) else 0
+                self._send_json({"ok": True, "removed": removed, "cart": stores["cart"].get_summary(out_dir)})
+                return
+
+            if path == "/api/cart/refresh":
+                cid = str(body.get("cart_id") or "").strip()
+                stores = _get_v2_stores()
+                entry = stores["cart"].get_entry(cid)
+                if not entry:
+                    self._send_json({"ok": False, "error": "未找到对应的待下载条目。"}, status=404)
+                    return
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                try:
+                    fresh = inspect_resource_link(
+                        entry["canonical_url"],
+                        project_root=project_root,
+                        output_dir=out_dir,
+                        proxy=str(cfg.get("proxy") or ""),
+                        engine=str(cfg.get("engine") or "auto"),
+                        telethon_api_id=str(cfg.get("telethon_api_id") or ""),
+                        telethon_api_hash=str(cfg.get("telethon_api_hash") or ""),
+                        classification_mode=str(cfg.get("classification_mode") or "smart"),
+                        library=_get_library(),
+                        snapshot_store=stores["snapshots"],
+                        media_stats_store=stores["media_stats"],
+                        thumb_cache=stores["thumbs"],
+                        demo=str(entry.get("snapshot_id") or "").startswith("demo_"),
+                    )
+                    drift = stores["cart"].record_drift_check(cid, fresh)
+                except Exception as exc:
+                    if _is_missing_tdl_exc(exc):
+                        self._send_json({"ok": False, "missing_tdl": True, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
+                    if _is_not_logged_in_exc(exc):
+                        self._send_json({"ok": False, "not_logged_in": True, "error": str(exc)}, status=400)
+                        return
+                    self._send_json({"ok": False, "error": f"刷新核对失败：{exc}"}, status=500)
+                    return
+                self._send_json(
+                    {
+                        "ok": True,
+                        "drift": drift,
+                        "source_diff": drift,
+                        "requires_reconfirm": bool(drift.get("requires_reconfirm", drift.get("has_drift", False))),
+                        "fresh_snapshot": fresh,
+                        "cart": stores["cart"].get_summary(out_dir),
+                    }
+                )
+                return
+
+            if path == "/api/cart/commit":
+                stores = _get_v2_stores()
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                profile = str(body.get("batch_profile") or "")
+                if profile and profile not in BATCH_PROFILES:
+                    self._send_json({"ok": False, "error": "未知下载方案。"}, status=400)
+                    return
+                try:
+                    payloads, report = stores["cart"].prepare_commit_payloads(
+                        out_dir, preserve_logical_slots=True,
+                        allow_disk_override=bool(body.get("allow_disk_override", False)),
+                        allow_drift_override=bool(body.get("allow_drift_override", False)),
+                    )
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+
+                # Separate demo items vs real Telegram/Telegraph items
+                demo_skipped = 0
+                created_jobs: List[Dict[str, Any]] = []
+                committed_real_ids: List[str] = []
+                entry_by_id = {e["cart_id"]: e for e in report.get("entries") or [] if e.get("checked")}
+                entry_by_url = {e["canonical_url"]: e for e in report.get("entries") or [] if e.get("checked")}
+                for ln, overrides in payloads:
+                    cid_hint = str(overrides.get("cart_id") or "")
+                    e_meta = entry_by_id.get(cid_hint) or entry_by_url.get(ln.canonical_url)
+                    if e_meta and e_meta.get("is_demo"):
+                        demo_skipped += 1
+                        continue
+                    if profile:
+                        overrides = {**overrides, **BATCH_PROFILES[profile]}
+                    job = job_manager.enqueue(ln, overrides=overrides)
+                    created_jobs.append(job.to_dict())
+                    if e_meta:
+                        committed_real_ids.append(e_meta["cart_id"])
+
+                if not created_jobs and demo_skipped > 0:
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "is_demo": True,
+                            "error": f"已选中的 {demo_skipped} 部作品为演示数据；请登录 Telegram 后解析真实链接加入清单即可开始下载。",
+                        },
+                        status=400,
+                    )
+                    return
+
+                if bool(body.get("remove_committed", True)):
+                    for cid in committed_real_ids:
+                        stores["cart"].remove_entry(cid)
+
+                self._send_json(
+                    {
+                        "ok": True,
+                        "count": len(created_jobs),
+                        "demo_skipped": demo_skipped,
+                        "excluded_duplicates": report["excluded_duplicates"],
+                        "jobs": created_jobs,
+                        "cart": stores["cart"].get_summary(out_dir),
+                    }
+                )
+                return
+
+            if path == "/api/cart/plans/save":
+                stores = _get_v2_stores()
+                name = str(body.get("name") or "").strip()
+                plan = stores["cart"].save_plan(name=name)
+                export_payload = stores["cart"].export_plan_payload(name=plan["name"])
+                self._send_json(
+                    {
+                        "ok": True,
+                        "plan": plan,
+                        "export_payload": export_payload,
+                        "plans": stores["cart"].list_plans(),
+                    }
+                )
+                return
+
+            if path == "/api/cart/plans/load":
+                pid = str(body.get("plan_id") or "").strip()
+                if not pid:
+                    self._send_json({"ok": False, "error": "请指定方案 ID。"}, status=400)
+                    return
+                stores = _get_v2_stores()
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                try:
+                    cnt = stores["cart"].load_plan(pid, replace=bool(body.get("replace", False)))
+                except KeyError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=404)
+                    return
+                self._send_json({"ok": True, "imported": cnt, "cart": stores["cart"].get_summary(out_dir)})
+                return
+
+            if path == "/api/cart/plans/delete":
+                pid = str(body.get("plan_id") or "").strip()
+                stores = _get_v2_stores()
+                deleted = stores["cart"].delete_plan(pid)
+                self._send_json({"ok": True, "deleted": deleted, "plans": stores["cart"].list_plans()})
+                return
+
+            if path == "/api/cart/plans/import":
+                payload = body.get("plan") if isinstance(body.get("plan"), dict) else body
+                stores = _get_v2_stores()
+                cfg = _merge_config_defaults(config_store.get())
+                out_dir = Path(str(cfg.get("output_dir") or (project_root / DEFAULT_LIBRARY_ROOT)))
+                try:
+                    cnt = stores["cart"].import_plan_payload(payload, replace=bool(body.get("replace", False)))
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": True, "imported": cnt, "cart": stores["cart"].get_summary(out_dir)})
+                return
+
+            if path == "/api/search":
+                keyword = str(body.get("keyword") or "").strip()
+                if not keyword:
+                    self._send_json({"ok": False, "error": "请输入搜索关键词。"}, status=400)
+                    return
+                chats = body.get("chats") if isinstance(body.get("chats"), list) else None
+                cfg = _merge_config_defaults(config_store.get())
+                stores = _get_v2_stores()
+                try:
+                    res = search_across_channels(
+                        keyword,
+                        project_root=project_root,
+                        chats=chats,
+                        media_filter=str(body.get("media_filter") or "all"),
+                        limit=_clamp_scan_limit(body.get("limit"), default=50, maximum=200),
+                        live_scan=bool(body.get("live_scan", True)),
+                        proxy=str(body.get("proxy") or cfg.get("proxy") or ""),
+                        telethon_api_id=str(cfg.get("telethon_api_id") or ""),
+                        telethon_api_hash=str(cfg.get("telethon_api_hash") or ""),
+                        library=_get_library(),
+                        index_store=stores["search_index"],
+                    )
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"资源搜索失败：{exc}"}, status=500)
+                    return
+                self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/import/file":
+                filename = str(body.get("filename") or "dropped.txt").strip()
+                content = str(body.get("content") or "")
+                raw_b64 = str(body.get("content_base64") or "").strip()
+                raw_bytes: Optional[bytes] = None
+                if raw_b64:
+                    import base64 as _b64
+                    try:
+                        raw_bytes = _b64.b64decode(raw_b64, validate=True)
+                    except Exception:
+                        self._send_json({"ok": False, "error": "图片 Base64 数据无效。"}, status=400)
+                        return
+                if not content.strip() and not raw_bytes:
+                    self._send_json({"ok": False, "error": "文件内容为空。"}, status=400)
+                    return
+                try:
+                    parsed_res = parse_any_dropped_input(filename, content, raw_bytes=raw_bytes)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": bool(parsed_res.get("ok", True)), **parsed_res})
+                return
+
+            if path in ("/api/demo30/start", "/api/demo/start"):
+                scenario = str(body.get("scenario") or "album_120").strip()
+                demo_eng = _get_v2_stores()["demo30"]
+                sess = demo_eng.start_session(scenario)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "isolated_sandbox": True,
+                        "writes_real_library": False,
+                        "writes_real_jobs": False,
+                        "session": sess,
+                    }
+                )
+                return
+
+            if path in ("/api/demo30/run", "/api/demo/run"):
+                sid = str(body.get("session_id") or "").strip()
+                if not sid:
+                    self._send_json({"ok": False, "error": "缺少演示 session_id"}, status=400)
+                    return
+                res = _get_v2_stores()["demo30"].execute_step(
+                    sid,
+                    selected_group_ids=body.get("selected_group_ids") if isinstance(body.get("selected_group_ids"), list) else None,
+                    file_limit=int(body.get("file_limit") or 0),
+                    simulate_page73_damage=bool(body.get("simulate_page73_damage", True)),
+                    repair_missing_only=bool(body.get("repair_missing_only", False)),
+                    lift_quota=bool(body.get("lift_quota", False)),
+                )
+                self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+
+            if path in ("/api/demo30/cleanup", "/api/demo/exit"):
+                sid = str(body.get("session_id") or "").strip()
+                demo_eng = _get_v2_stores()["demo30"]
+                res = demo_eng.cleanup_session(sid) if sid else demo_eng.exit_all_sessions()
+                self._send_json(res)
+                return
+
+            if path == "/api/intent/parse":
+                text = str(body.get("text") or "").strip()
+                trust = str(body.get("trust_level") or "user_input").strip()
+                res = parse_chinese_intent(text, trust_level=trust)
+                self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+
+            if path == "/api/intent/execute":
+                text = str(body.get("text") or "").strip()
+                trust = str(body.get("trust_level") or "user_input").strip()
+                parsed_intent = parse_chinese_intent(text, trust_level=trust)
+                if not parsed_intent.get("ok"):
+                    self._send_json(parsed_intent, status=400)
+                    return
+
+                constraints = parsed_intent.get("constraints") or {}
+                plan = parsed_intent.get("plan") or {}
+                action = str(constraints.get("action") or "")
+                dry_run = bool(parsed_intent.get("dry_run", False))
+                source = str(constraints.get("source") or "")
+                cfg = _merge_config_defaults(config_store.get())
+                proxy_val = str(body.get("proxy") or cfg.get("proxy") or "")
+                lib = _get_library()
+
+                # 1. Read-only update check ("只看有哪些更新，不要下载") -> REAL SubscriptionStore.check_updates(advance_cursor=False)
+                if dry_run or action == "check_updates_only":
+                    store = _get_subscription_store()
+                    try:
+                        chk = store.check_updates(
+                            chat=str(body.get("chat") or "").strip() or None,
+                            limit_per_channel=_clamp_scan_limit(body.get("limit_per_channel"), default=20, maximum=100),
+                            proxy=proxy_val,
+                            library=lib,
+                            advance_cursor=False,
+                            read_only=True,
+                        )
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "action": "check_updates_only",
+                                "real_checked": True,
+                                "advance_cursor": False,
+                                "cursor_advanced": False,
+                                "enqueued_count": 0,
+                                "media_requests": 0,
+                                "model_used": False,
+                                "outbound_calls": 0,
+                                "plan": plan,
+                                "candidates": list(chk.get("new_posts") or []),
+                                "errors": list(chk.get("errors") or []),
+                                "searched_scope": chk.get("searched_scope") or "",
+                                "result": chk,
+                            }
+                        )
+                    except Exception as exc:
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "action": "check_updates_only",
+                                "real_checked": True,
+                                "retryable": True,
+                                "advance_cursor": False,
+                                "cursor_advanced": False,
+                                "enqueued_count": 0,
+                                "media_requests": 0,
+                                "model_used": False,
+                                "outbound_calls": 0,
+                                "plan": plan,
+                                "candidates": [],
+                                "error": redact_sensitive_text(str(exc)),
+                            },
+                            status=200,
+                        )
+                    return
+
+                # 2. Yesterday / time-window favorites filter ("昨天收藏的漫画，只收没下过的")
+                if source == "saved_messages":
+                    saved_items = (
+                        list(body.get("saved_items"))
+                        if isinstance(body.get("saved_items"), list)
+                        else _get_v2_stores()["saved_sync"].list_items()
+                    )
+                    tr = constraints.get("date_range") or {}
+                    start_ts = int(tr.get("start_ts") or 0)
+                    end_ts = int(tr.get("end_ts") or 0)
+                    only_undl = bool(constraints.get("only_undownloaded", False))
+                    want_types = set(constraints.get("media_types") or [])
+                    filtered = []
+                    for it in saved_items:
+                        msg_date = int(it.get("date") or it.get("msg_date") or 0)
+                        if start_ts > 0 and msg_date > 0 and msg_date < start_ts:
+                            continue
+                        if end_ts > 0 and msg_date > 0 and msg_date > end_ts:
+                            continue
+                        if only_undl and bool(it.get("already_downloaded")):
+                            continue
+                        if want_types and "comic" in want_types:
+                            ms = str(it.get("media_summary") or it.get("title") or "").lower()
+                            if "视频" in ms and "图" not in ms and "漫" not in ms:
+                                continue
+                        filtered.append(it)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "action": "filter_saved_messages",
+                            "real_checked": True,
+                            "advance_cursor": False,
+                            "enqueued_count": 0,
+                            "media_requests": 0,
+                            "model_used": False,
+                            "outbound_calls": 0,
+                            "time_window": tr,
+                            "plan": plan,
+                            "candidates": filtered,
+                        }
+                    )
+                    return
+
+                # 3. Commute / budget offline pack ("2 GB 通勤包") -> real library + reading progress + remaining quota
+                if action == "offline_pack":
+                    budget_bytes = int(constraints.get("budget_bytes") or 0) or (2 * BYTES_PER_GB)
+                    quota_st = _get_quota_status_compat(job_manager, config_store)
+                    cart_entries = _get_v2_stores()["cart"].list_entries() if hasattr(_get_v2_stores()["cart"], "list_entries") else []
+                    real_pack = build_real_offline_pack_candidates(
+                        lib,
+                        quota_status=quota_st,
+                        reading_progress=lib.list_all_reading_progress(),
+                        cart_entries=cart_entries,
+                    )
+                    eff_budget = budget_bytes
+                    if real_pack.get("remaining_quota_bytes"):
+                        eff_budget = min(eff_budget, int(real_pack["remaining_quota_bytes"]))
+                    planned = plan_budget_offline_pack(
+                        real_pack["candidates"],
+                        budget_bytes=eff_budget,
+                        max_files=int(constraints.get("max_files") or 0),
+                        keep_originals_only=True,
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "action": "offline_pack",
+                            "real_checked": True,
+                            "used_real_sources": True,
+                            "demo_fallback_used": False,
+                            "enqueued_count": 0,
+                            "media_requests": 0,
+                            "model_used": False,
+                            "outbound_calls": 0,
+                            "plan": plan,
+                            "candidates": planned.get("selected") or [],
+                            "offline_pack": planned,
+                        }
+                    )
+                    return
+
+                self._send_json(
+                    {
+                        "ok": True,
+                        "action": action,
+                        "preview_only": True,
+                        "real_checked": True,
+                        "advance_cursor": False,
+                        "enqueued_count": 0,
+                        "media_requests": 0,
+                        "model_used": False,
+                        "outbound_calls": 0,
+                        "plan": plan,
+                        "parsed": parsed_intent,
+                        "candidates": [],
+                    }
+                )
+                return
+
+            if path == "/api/catalog/organize":
+                post_text = str(body.get("text") or "")
+                entities = body.get("entities") if isinstance(body.get("entities"), list) else ()
+                buttons = body.get("inline_buttons") if isinstance(body.get("inline_buttons"), list) else ()
+                extracted = extract_catalog_entries_from_post(
+                    post_text,
+                    entities=entities,
+                    inline_buttons=buttons,
+                    source_chat=str(body.get("source_chat") or ""),
+                    max_links=min(200, max(1, int(body.get("max_links") or 200))),
+                )
+                organized = organize_catalog_against_library(
+                    extracted["entries"],
+                    library=_get_library(),
+                    access_map=body.get("access_map") if isinstance(body.get("access_map"), dict) else None,
+                    series_name=str(body.get("series_name") or ""),
+                )
+                self._send_json({"ok": True, "extracted": extracted, "organized": organized, **organized})
+                return
+
+            if path == "/api/catalog/adjacent":
+                title = str(body.get("title") or "").strip()
+                posts = body.get("posts") if isinstance(body.get("posts"), list) else []
+                res = find_adjacent_series_episodes(
+                    title,
+                    posts,
+                    target_post_id=int(body.get("post_id") or 0),
+                )
+                self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/repair/inspect":
+                local_path_raw = str(body.get("local_path") or "").strip()
+                if not local_path_raw:
+                    self._send_json({"ok": False, "error": "请指定本地旧漫画 CBZ 或文件夹路径。"}, status=400)
+                    return
+                lib = _get_library()
+                try:
+                    raw_p = Path(local_path_raw)
+                    # Reject symlinks / Windows reparse points / junctions pointing outside allowed roots (T21)
+                    if raw_p.is_symlink():
+                        self._send_json({"ok": False, "error": "安全拦截：禁止通过符号链接或目录联接访问本地路径。"}, status=403)
+                        return
+                    try:
+                        lst = os.lstat(str(raw_p))
+                        if getattr(lst, "st_file_attributes", 0) & 0x400:
+                            self._send_json({"ok": False, "error": "安全拦截：禁止通过 Windows 目录联接访问本地路径。"}, status=403)
+                            return
+                    except OSError:
+                        pass
+                    p = raw_p.resolve()
+                    allowed_roots = (lib.library_root.resolve(), project_root.resolve())
+                    if not any(p.is_relative_to(r) for r in allowed_roots):
+                        self._send_json({"ok": False, "error": "安全拦截：仅允许检查媒体库或项目目录内的本地漫画文件。"}, status=403)
+                        return
+                except OSError:
+                    self._send_json({"ok": False, "error": "路径无效。"}, status=400)
+                    return
+                local_info = inspect_local_book_pages(p)
+                if not local_info.get("ok"):
+                    self._send_json(local_info, status=400)
+                    return
+
+                online_items = body.get("online_items") if isinstance(body.get("online_items"), list) else []
+                reference_work: Optional[Dict[str, Any]] = None
+                ref_sid = str(body.get("reference_snapshot_id") or "").strip()
+                ref_url = str(body.get("reference_url") or "").strip()
+                if not online_items and ref_sid:
+                    snap = _get_v2_stores()["snapshots"].get(ref_sid)
+                    if snap:
+                        reference_work = {
+                            "snapshot_id": ref_sid,
+                            "title": snap.get("title") or "",
+                            "url": snap.get("canonical_url") or snap.get("url") or ref_url,
+                        }
+                        online_items = [
+                            {
+                                "item_id": it.get("item_id"),
+                                "filename": it.get("filename") or "",
+                                "size_bytes": int(it.get("size_bytes") or 0),
+                                "sha256": it.get("sha256") or "",
+                                "dhash": it.get("dhash"),
+                            }
+                            for it in (snap.get("items") or [])
+                            if it.get("kind") == "image"
+                        ]
+                elif ref_url and reference_work is None:
+                    reference_work = {"url": ref_url, "title": ref_url}
+
+                match_res = (
+                    match_local_book_against_online_manifest(local_info["pages"], online_items)
+                    if online_items
+                    else None
+                )
+                self._send_json(
+                    {
+                        "ok": True,
+                        "local": local_info,
+                        "reference_work": reference_work,
+                        "match": match_res,
+                        "aligned_reusable": list((match_res or {}).get("aligned_reusable") or []),
+                        "likely_missing": list((match_res or {}).get("likely_missing") or []),
+                        "out_of_order": list((match_res or {}).get("out_of_order") or []),
+                        "uncertain": list((match_res or {}).get("uncertain") or []),
+                        "estimated_new_bytes": int((match_res or {}).get("estimated_new_bytes") or 0),
+                        "unknown_size_count": int((match_res or {}).get("unknown_size_count") or 0),
+                        "files_to_replace": list((match_res or {}).get("files_to_replace") or []),
+                    }
+                )
+                return
+
+            if path == "/api/offline-pack/plan":
+                chapters = body.get("chapters") if isinstance(body.get("chapters"), list) else []
+                use_real = bool(body.get("use_real_candidates", not chapters))
+                used_real_sources = False
+                rem_quota_bytes: Optional[int] = None
+                if use_real and not chapters:
+                    lib = _get_library()
+                    quota_st = _get_quota_status_compat(job_manager, config_store)
+                    cart_store = _get_v2_stores()["cart"]
+                    cart_entries = cart_store.list_entries() if hasattr(cart_store, "list_entries") else []
+                    real_pack = build_real_offline_pack_candidates(
+                        lib,
+                        quota_status=quota_st,
+                        reading_progress=lib.list_all_reading_progress(),
+                        cart_entries=cart_entries,
+                    )
+                    chapters = real_pack["candidates"]
+                    used_real_sources = True
+                    rem_quota_bytes = real_pack.get("remaining_quota_bytes")
+                budget_bytes = int(body.get("budget_bytes") or 0)
+                if budget_bytes <= 0 and body.get("budget_gb"):
+                    budget_bytes = int(float(body["budget_gb"]) * BYTES_PER_GB)
+                if rem_quota_bytes and (budget_bytes <= 0 or rem_quota_bytes < budget_bytes):
+                    budget_bytes = int(rem_quota_bytes)
+                res = plan_budget_offline_pack(
+                    chapters,
+                    budget_bytes=budget_bytes,
+                    max_files=int(body.get("max_files") or 0),
+                    keep_originals_only=bool(body.get("keep_originals_only", True)),
+                    exclude_already_read=bool(body.get("exclude_already_read", True)),
+                )
+                self._send_json(
+                    {
+                        "ok": True,
+                        "used_real_sources": used_real_sources,
+                        "demo_fallback_used": False,
+                        **res,
+                    }
+                )
+                return
+
+            if path == "/api/habits":
+                try:
+                    rule = _get_v2_stores()["habits"].save_rule(
+                        str(body.get("chat_key") or ""),
+                        body.get("actions") if isinstance(body.get("actions"), dict) else {},
+                        title=str(body.get("title") or ""),
+                        scope_desc=str(body.get("scope_desc") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": True, "rule": rule, "rules": _get_v2_stores()["habits"].list_rules()})
+                return
+
+            if path == "/api/habits/toggle":
+                rid = str(body.get("rule_id") or "").strip()
+                updated = _get_v2_stores()["habits"].set_enabled(rid, bool(body.get("enabled", True)))
+                self._send_json({"ok": updated is not None, "rule": updated, "rules": _get_v2_stores()["habits"].list_rules()})
+                return
+
+            if path == "/api/habits/delete":
+                rid = str(body.get("rule_id") or "").strip()
+                deleted = _get_v2_stores()["habits"].delete_rule(rid)
+                self._send_json({"ok": True, "deleted": deleted, "rules": _get_v2_stores()["habits"].list_rules()})
+                return
+
+            if path == "/api/habits/clear":
+                cnt = _get_v2_stores()["habits"].clear_all()
+                self._send_json({"ok": True, "cleared": cnt, "rules": []})
+                return
+
+            if path == "/api/habits/undo":
+                res = _get_v2_stores()["habits"].undo_last()
+                self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+
+            if path == "/api/habits/preview":
+                res = _get_v2_stores()["habits"].resolve_effective_actions(
+                    str(body.get("chat_key") or ""),
+                    adhoc_overrides=body.get("adhoc_overrides") if isinstance(body.get("adhoc_overrides"), dict) else None,
+                    dry_run=True,
+                )
+                self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/schedule":
+                setter = getattr(job_manager, "set_schedule_config", None)
+                sc = setter(body) if callable(setter) else {}
+                self._send_json({"ok": True, "schedule": sc})
+                return
+
+            if path == "/api/drop-folder/config":
+                res = _get_v2_stores()["drop_folder"].configure(
+                    str(body.get("directory") or ""),
+                    enabled=bool(body.get("enabled", True)),
+                )
+                self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+
+            if path == "/api/drop-folder/scan":
+                wait_sec = float(body.get("stability_wait_sec") or 0.0)
+                res = _get_v2_stores()["drop_folder"].scan_once(stability_wait_sec=wait_sec)
+                self._send_json(res)
+                return
+
+            if path == "/api/drop-folder/inbox/consume":
+                ids = body.get("inbox_ids") if isinstance(body.get("inbox_ids"), list) else None
+                st = str(body.get("status") or "consumed").strip()
+                try:
+                    cnt = _get_v2_stores()["drop_folder"].consume_inbox(ids, status=st)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": True, "updated": cnt, **_get_v2_stores()["drop_folder"].status()})
+                return
+
+            m_prog_post = _COMIC_PROGRESS_RE.match(path)
+            if m_prog_post:
+                comic_id = unquote(m_prog_post.group(1))
+                lib = _get_library()
+                rec = self._local_record(lib, comic_id)
+                if not rec:
+                    return
+                prog = lib.save_reading_progress(
+                    comic_id,
+                    page_index=int(body["page_index"]) if body.get("page_index") is not None else None,
+                    file_index=int(body["file_index"]) if body.get("file_index") is not None else None,
+                    char_offset=int(body["char_offset"]) if body.get("char_offset") is not None else None,
+                    bookmark_note=str(body["bookmark_note"]) if "bookmark_note" in body else None,
+                    encoding=str(body["encoding"]) if "encoding" in body else None,
+                )
+                self._send_json({"ok": True, "progress": prog})
+                return
+
+            if path == "/api/monitor/watch":
+                url = str(body.get("url") or "").strip()
+                snap = body.get("snapshot") if isinstance(body.get("snapshot"), dict) else {}
+                if not url:
+                    self._send_json({"ok": False, "error": "缺少帖子链接"}, status=400)
+                    return
+                res = _get_v2_stores()["post_monitor"].watch_post(
+                    url,
+                    title=str(body.get("title") or snap.get("title") or url),
+                    baseline_snapshot=snap,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/monitor/check":
+                url = str(body.get("url") or "").strip()
+                fresh = body.get("fresh_snapshot") if isinstance(body.get("fresh_snapshot"), dict) else {}
+                res = _get_v2_stores()["post_monitor"].check_diff_without_mutating_baseline(url, fresh)
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+
+            if path == "/api/saved-messages/triage":
+                mids = body.get("msg_ids") if isinstance(body.get("msg_ids"), list) else []
+                st = str(body.get("status") or "done").strip()
+                try:
+                    cnt = _get_v2_stores()["saved_sync"].mark_status(mids, st)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                self._send_json({"ok": True, "updated": cnt})
+                return
+
+            if path in ("/api/share/export-rules", "/api/share/export"):
+                raw_rules = body.get("rules") if isinstance(body.get("rules"), list) else None
+                rules = raw_rules if raw_rules is not None else _get_v2_stores()["habits"].list_rules()
+                res = build_redacted_rule_template(rules, template_name=str(body.get("name") or "我的纸飞机筛选规则模板"))
+                self._send_json(res)
+                return
+
+            if path == "/api/share/achievement-card":
+                res = build_redacted_achievement_card(
+                    reused_files=int(body.get("reused_files") or 0),
+                    repaired_items=int(body.get("repaired_items") or 0),
+                    saved_bytes=int(body.get("saved_bytes") or 0),
+                    added_works=int(body.get("added_works") or 0),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/diagnostics/explain":
+                res = translate_error_to_actionable(
+                    str(body.get("error") or ""),
+                    verified_count=int(body.get("verified_count") or 0),
+                    expected_count=int(body.get("expected_count") or 0),
+                    missing_slots=body.get("missing_slots") if isinstance(body.get("missing_slots"), list) else (),
+                )
+                self._send_json({"ok": True, **res})
+                return
+
+            m_reconcile = _JOB_RECONCILE_RE.match(path)
+            if m_reconcile:
+                jid = unquote(m_reconcile.group(1))
+                fn = getattr(job_manager, "reconcile_job_delivery", None)
+                if not callable(fn):
+                    self._send_json({"ok": False, "error": "任务核对模块暂不可用"}, status=503)
+                    return
+                res = fn(jid)
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+
+            m_retry_miss = _JOB_RETRY_MISSING_RE.match(path)
+            if m_retry_miss:
+                jid = unquote(m_retry_miss.group(1))
+                fn = getattr(job_manager, "retry_missing_items", None)
+                if not callable(fn):
+                    self._send_json({"ok": False, "error": "补取缺页功能暂不可用"}, status=503)
+                    return
+                res = fn(jid, reconcile_only=bool(body.get("reconcile_only", False)))
+                if res is None:
+                    self._send_json({"ok": False, "error": "未找到可补取的任务"}, status=404)
+                    return
+                if isinstance(res, dict):
+                    status_code = int(res.get("status") or (200 if res.get("ok") else 400))
+                    self._send_json(res, status=status_code)
+                    return
+                self._send_json({"ok": True, "job": res.to_dict()})
+                return
+
+            m_repack = _JOB_REPACKAGE_RE.match(path)
+            if m_repack:
+                jid = unquote(m_repack.group(1))
+                tgt = str(body.get("target") or "pdf").strip().lower()
+                fn = getattr(job_manager, "repackage_job_artifact", None)
+                if not callable(fn):
+                    self._send_json({"ok": False, "error": "打包修复模块暂不可用"}, status=503)
+                    return
+                res = fn(jid, target=tgt)
+                self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+
+            if path == "/api/library/missing-episodes/search":
+                series_name = str(body.get("series_name") or "").strip()
+                missing = body.get("missing_chapters")
+                if not series_name or not isinstance(missing, list):
+                    self._send_json({"ok": False, "error": "请指定作品系列名和缺失章节列表。"}, status=400)
+                    return
+                chats = body.get("chats") if isinstance(body.get("chats"), list) else None
+                cfg = _merge_config_defaults(config_store.get())
+                stores = _get_v2_stores()
+                try:
+                    res = search_missing_episode_candidates(
+                        series_name,
+                        missing,
+                        project_root=project_root,
+                        chats=chats,
+                        proxy=str(cfg.get("proxy") or ""),
+                        telethon_api_id=str(cfg.get("telethon_api_id") or ""),
+                        telethon_api_hash=str(cfg.get("telethon_api_hash") or ""),
+                        library=_get_library(),
+                        index_store=stores["search_index"],
+                    )
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"寻源补全失败：{exc}"}, status=500)
+                    return
+                self._send_json({"ok": True, **res})
                 return
 
             self._send_json({"error": "Not found"}, status=404)

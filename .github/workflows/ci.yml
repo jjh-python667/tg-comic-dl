@@ -41,6 +41,7 @@ jobs:
           ALL_PROXY: http://127.0.0.1:1
           NO_PROXY: 127.0.0.1,localhost
       - run: node tests/test_ui.js
+      - run: node tests/test_ui_v2.js
       - run: node scripts/check-assets.mjs
       - name: Parse the Windows installer
         if: runner.os == 'Windows'
